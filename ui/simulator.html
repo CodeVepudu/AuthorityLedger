@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Approval Lifecycle Authority - Transition simulator</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 1000px; margin: 2rem auto; padding: 0 1rem; color: #1a1a1a; }
+    nav a { margin-right: 1rem; }
+    .banner { background: #f4f5f7; border-left: 4px solid #444; padding: 0.75rem 1rem; margin: 1rem 0; }
+    .actions button { margin: 0.35rem 0.35rem 0 0; padding: 0.5rem 0.85rem; cursor: pointer; }
+    .result { border: 1px solid #d0d5dd; border-radius: 6px; padding: 1rem; margin: 1rem 0; background: #f9fafb; }
+    footer { margin-top: 2.5rem; padding-top: 1rem; border-top: 1px solid #d0d5dd; color: #475467; }
+  </style>
+</head>
+<body>
+  <h1>Approval Lifecycle Authority</h1>
+  <p>The missing state kernel between engineering signals and governance records. Not a replacement for your GRC tool.</p>
+  <div class="banner">Demo prototype. Sample data only, made up to show the governance concept. No real model, customer, or production data. Not a production tool.</div>
+
+  <nav>
+    <a href="/portfolio">Portfolio</a>
+    <a href="/detail">Model detail</a>
+    <a href="/simulator">Transition simulator</a>
+    <a href="/ledger">Ledger</a>
+  </nav>
+
+  <h2>3. Transition simulator</h2>
+  <div>
+    <label>Model: <select id="modelSelect"></select></label>
+    <label style="margin-left:1rem;">Acting role: <select id="roleSelect"></select></label>
+    <label style="margin-left:1rem;">Resume target:
+      <select id="resumeTarget">
+        <option value="RESTRICTED">RESTRICTED</option>
+        <option value="APPROVED">APPROVED</option>
+      </select>
+    </label>
+  </div>
+
+  <div class="actions">
+    <button onclick="sendTrigger('drift_signal')">Inject drift signal</button>
+    <button onclick="sendTrigger('vendor_change_notice')">Inject vendor change notice</button>
+    <button onclick="sendTrigger('material_change')">Inject material change</button>
+    <button onclick="sendTrigger('incident')">Inject incident</button>
+    <button onclick="sendTrigger('pause_authority')">Suspend (pause authority)</button>
+    <button onclick="sendTrigger('urgency_override')">Test blocked urgency override</button>
+    <button onclick="sendTrigger('resume_sign_off')">Sign off and resume</button>
+  </div>
+
+  <div class="result" id="resultBox">No event simulated yet.</div>
+
+  <footer>Demo prototype. Sample data only, made up to show the governance concept. No real model, customer, or production data. Not a production tool.</footer>
+
+  <script>
+    async function initSelectors() {
+      const res = await fetch('/api/portfolio');
+      const data = await res.json();
+      const mSel = document.getElementById('modelSelect');
+      const rSel = document.getElementById('roleSelect');
+      const prevM = mSel.value || 'payments-fraud';
+      const prevR = rSel.value || 'Payments Risk Lead';
+
+      mSel.innerHTML = data.models.map(m =>
+        `<option value="${m.model_id}" ${m.model_id === prevM ? 'selected' : ''}>${m.name} (${m.state})</option>`
+      ).join('');
+
+      rSel.innerHTML = data.roles.map(r =>
+        `<option value="${r}" ${r === prevR ? 'selected' : ''}>${r}</option>`
+      ).join('');
+    }
+
+    async function sendTrigger(trigger) {
+      const res = await fetch('/api/simulate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model_id: document.getElementById('modelSelect').value,
+          actor_role: document.getElementById('roleSelect').value,
+          resume_target: document.getElementById('resumeTarget').value,
+          trigger
+        })
+      });
+      const data = await res.json();
+      const r = data.result;
+      const unmet = r.unmet_requirements && r.unmet_requirements.length
+        ? `<br>Unmet requirements: ${r.unmet_requirements.join(', ')}`
+        : '';
+      document.getElementById('resultBox').innerHTML = `
+        <strong>${r.allowed ? 'ALLOWED' : 'REFUSED'}</strong>: ${r.reason}<br>
+        State: ${r.previous_state} -> <strong>${r.new_state}</strong>${unmet}
+      `;
+      await initSelectors();
+    }
+
+    initSelectors();
+  </script>
+</body>
+</html>

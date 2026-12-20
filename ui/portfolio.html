@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Approval Lifecycle Authority - Portfolio</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 1000px; margin: 2rem auto; padding: 0 1rem; color: #1a1a1a; }
+    nav a { margin-right: 1rem; }
+    .banner { background: #f4f5f7; border-left: 4px solid #444; padding: 0.75rem 1rem; margin: 1rem 0; }
+    .grid { display: flex; gap: 1rem; flex-wrap: wrap; margin: 1rem 0; }
+    .card { border: 1px solid #d0d5dd; border-radius: 6px; padding: 0.75rem 1rem; min-width: 120px; }
+    table { width: 100%; border-collapse: collapse; margin-top: 1rem; }
+    th, td { border: 1px solid #d0d5dd; padding: 0.5rem 0.65rem; text-align: left; }
+    th { background: #f9fafb; }
+    button { padding: 0.45rem 0.8rem; cursor: pointer; }
+    footer { margin-top: 2.5rem; padding-top: 1rem; border-top: 1px solid #d0d5dd; color: #475467; }
+  </style>
+</head>
+<body>
+  <h1>Approval Lifecycle Authority</h1>
+  <p>The missing state kernel between engineering signals and governance records. Not a replacement for your GRC tool.</p>
+  <div class="banner">Demo prototype. Sample data only, made up to show the governance concept. No real model, customer, or production data. Not a production tool.</div>
+
+  <nav>
+    <a href="/portfolio">Portfolio</a>
+    <a href="/detail">Model detail</a>
+    <a href="/simulator">Transition simulator</a>
+    <a href="/ledger">Ledger</a>
+  </nav>
+
+  <h2>1. Portfolio</h2>
+  <p id="meta"></p>
+  <div class="grid" id="counts"></div>
+
+  <div>
+    <button onclick="advanceClock(7)">Advance clock +7 days</button>
+    <button onclick="advanceClock(20)">Advance clock +20 days</button>
+    <button onclick="resetDemo()">Reset sample data</button>
+  </div>
+
+  <table>
+    <thead>
+      <tr>
+        <th>Model</th>
+        <th>State</th>
+        <th>Days to expiry</th>
+        <th>Pause authority</th>
+        <th>Open watch reason</th>
+      </tr>
+    </thead>
+    <tbody id="rows"></tbody>
+  </table>
+
+  <footer>Demo prototype. Sample data only, made up to show the governance concept. No real model, customer, or production data. Not a production tool.</footer>
+
+  <script>
+    async function loadPortfolio() {
+      const res = await fetch('/api/portfolio');
+      const data = await res.json();
+      const next = data.next_deadline
+        ? `${data.next_deadline.name} in ${data.next_deadline.days_to_expiry} days (${data.next_deadline.expiry_date})`
+        : 'None';
+      document.getElementById('meta').textContent = `Reference date: ${data.as_of} | Next live deadline: ${next}`;
+
+      const countsEl = document.getElementById('counts');
+      countsEl.innerHTML = '';
+      for (const [state, count] of Object.entries(data.state_counts)) {
+        const div = document.createElement('div');
+        div.className = 'card';
+        div.innerHTML = `<strong>${state}</strong><div>${count}</div>`;
+        countsEl.appendChild(div);
+      }
+
+      const tbody = document.getElementById('rows');
+      tbody.innerHTML = '';
+      for (const m of data.models) {
+        const tr = document.createElement('tr');
+        tr.innerHTML = `
+          <td><a href="/detail?model=${encodeURIComponent(m.model_id)}">${m.name}</a></td>
+          <td>${m.state}</td>
+          <td>${m.days_to_expiry === null ? 'No date' : m.days_to_expiry}</td>
+          <td>${m.pause_authority}</td>
+          <td>${m.open_watch_reason}</td>
+        `;
+        tbody.appendChild(tr);
+      }
+    }
+
+    async function advanceClock(days) {
+      await fetch('/api/clock', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ advance_days: days })
+      });
+      loadPortfolio();
+    }
+
+    async function resetDemo() {
+      await fetch('/api/reset', { method: 'POST' });
+      loadPortfolio();
+    }
+
+    loadPortfolio();
+  </script>
+</body>
+</html>

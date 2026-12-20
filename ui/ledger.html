@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Approval Lifecycle Authority - Ledger</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 1100px; margin: 2rem auto; padding: 0 1rem; color: #1a1a1a; }
+    nav a { margin-right: 1rem; }
+    .banner { background: #f4f5f7; border-left: 4px solid #444; padding: 0.75rem 1rem; margin: 1rem 0; }
+    table { width: 100%; border-collapse: collapse; margin-top: 1rem; font-size: 0.9rem; }
+    th, td { border: 1px solid #d0d5dd; padding: 0.45rem 0.55rem; text-align: left; }
+    th { background: #f9fafb; }
+    button { padding: 0.45rem 0.8rem; margin-right: 0.5rem; cursor: pointer; }
+    footer { margin-top: 2.5rem; padding-top: 1rem; border-top: 1px solid #d0d5dd; color: #475467; }
+  </style>
+</head>
+<body>
+  <h1>Approval Lifecycle Authority</h1>
+  <p>The missing state kernel between engineering signals and governance records. Not a replacement for your GRC tool.</p>
+  <div class="banner">Demo prototype. Sample data only, made up to show the governance concept. No real model, customer, or production data. Not a production tool.</div>
+
+  <nav>
+    <a href="/portfolio">Portfolio</a>
+    <a href="/detail">Model detail</a>
+    <a href="/simulator">Transition simulator</a>
+    <a href="/ledger">Ledger</a>
+  </nav>
+
+  <h2>4. Hash-chained ledger</h2>
+  <div>
+    <button onclick="verifyChain()">Verify chain</button>
+    <button onclick="flipByte()">Flip 1 byte (tamper demo)</button>
+    <button onclick="resetDemo()">Reset demo</button>
+  </div>
+  <p id="status"></p>
+
+  <table>
+    <thead>
+      <tr>
+        <th>#</th>
+        <th>Date</th>
+        <th>Model</th>
+        <th>Actor</th>
+        <th>Trigger</th>
+        <th>Transition</th>
+        <th>Evidence hash</th>
+        <th>Prev hash</th>
+        <th>Entry hash</th>
+      </tr>
+    </thead>
+    <tbody id="rows"></tbody>
+  </table>
+
+  <footer><div>Demo prototype. Sample data only, made up to show the governance concept. No real model, customer, or production data. Not a production tool.</div>
+  <div style="margin-top: 0.35rem;">Copyright (c) 2026 Shreedhar Kala. Sample governance prototype; not for production use.</div></footer>
+  
+  <script>
+    async function loadLedger() {
+      const res = await fetch('/api/ledger');
+      const data = await res.json();
+      renderVerification(data.verification);
+      const tbody = document.getElementById('rows');
+      tbody.innerHTML = '';
+      for (const e of data.entries) {
+        const tr = document.createElement('tr');
+        tr.innerHTML = `
+          <td>${e.index}</td>
+          <td>${e.timestamp}</td>
+          <td>${e.model_name}</td>
+          <td>${e.actor_role}</td>
+          <td>${e.trigger}</td>
+          <td>${e.previous_state} -> ${e.new_state}</td>
+          <td>${e.evidence_hash.slice(0, 12)}...</td>
+          <td>${e.previous_ledger_hash.slice(0, 12)}...</td>
+          <td>${e.entry_hash.slice(0, 12)}...</td>
+        `;
+        tbody.appendChild(tr);
+      }
+    }
+
+    function renderVerification(v) {
+      const el = document.getElementById('status');
+      if (v.intact) {
+        el.textContent = `Chain INTACT (${v.entry_count} entries verified).`;
+      } else {
+        const reasons = v.errors.map(err => `Row ${err.index}: ${err.reason}`).join(' | ');
+        el.textContent = `Chain BROKEN: ${reasons}`;
+      }
+    }
+
+    async function verifyChain() {
+      const res = await fetch('/api/ledger/verify', { method: 'POST' });
+      renderVerification(await res.json());
+    }
+
+    async function flipByte() {
+      await fetch('/api/ledger/tamper', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ entry_index: 1 })
+      });
+      loadLedger();
+    }
+
+    async function resetDemo() {
+      await fetch('/api/reset', { method: 'POST' });
+      loadLedger();
+    }
+
+    loadLedger();
+  </script>
+</body>
+</html>

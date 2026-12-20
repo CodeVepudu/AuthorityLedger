@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Approval Lifecycle Authority - Model detail</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 1000px; margin: 2rem auto; padding: 0 1rem; color: #1a1a1a; }
+    nav a { margin-right: 1rem; }
+    .banner { background: #f4f5f7; border-left: 4px solid #444; padding: 0.75rem 1rem; margin: 1rem 0; }
+    table { width: 100%; border-collapse: collapse; margin-top: 0.75rem; }
+    th, td { border: 1px solid #d0d5dd; padding: 0.5rem 0.65rem; text-align: left; }
+    th { background: #f9fafb; }
+    .box { border: 1px solid #d0d5dd; border-radius: 6px; padding: 1rem; margin: 1rem 0; }
+    footer { margin-top: 2.5rem; padding-top: 1rem; border-top: 1px solid #d0d5dd; color: #475467; }
+  </style>
+</head>
+<body>
+  <h1>Approval Lifecycle Authority</h1>
+  <p>The missing state kernel between engineering signals and governance records. Not a replacement for your GRC tool.</p>
+  <div class="banner">Demo prototype. Sample data only, made up to show the governance concept. No real model, customer, or production data. Not a production tool.</div>
+
+  <nav>
+    <a href="/portfolio">Portfolio</a>
+    <a href="/detail">Model detail</a>
+    <a href="/simulator">Transition simulator</a>
+    <a href="/ledger">Ledger</a>
+  </nav>
+
+  <h2>2. Model detail</h2>
+  <label for="modelSelect">Model: </label>
+  <select id="modelSelect" onchange="renderDetail()"></select>
+
+  <div class="box" id="summary"></div>
+
+  <h3>Resumption gates</h3>
+  <form id="gatesForm"></form>
+
+  <h3>State timeline</h3>
+  <table>
+    <thead>
+      <tr>
+        <th>Event</th>
+        <th>Date</th>
+        <th>Actor role</th>
+        <th>Trigger</th>
+        <th>Transition</th>
+        <th>Note</th>
+      </tr>
+    </thead>
+    <tbody id="timeline"></tbody>
+  </table>
+
+  <footer>Demo prototype. Sample data only, made up to show the governance concept. No real model, customer, or production data. Not a production tool.</footer>
+
+  <script>
+    let portfolioData = null;
+    const params = new URLSearchParams(window.location.search);
+    let selectedId = params.get('model') || 'payments-fraud';
+
+    async function loadAll() {
+      const [pRes, lRes] = await Promise.all([fetch('/api/portfolio'), fetch('/api/ledger')]);
+      portfolioData = await pRes.json();
+      const ledgerData = await lRes.json();
+
+      const sel = document.getElementById('modelSelect');
+      sel.innerHTML = '';
+      for (const m of portfolioData.models) {
+        const opt = document.createElement('option');
+        opt.value = m.model_id;
+        opt.textContent = `${m.name} (${m.state})`;
+        if (m.model_id === selectedId) opt.selected = true;
+        sel.appendChild(opt);
+      }
+
+      const model = portfolioData.models.find(m => m.model_id === sel.value) || portfolioData.models[0];
+      selectedId = model.model_id;
+
+      document.getElementById('summary').innerHTML = `
+        <strong>${model.name}</strong><br>
+        State: <strong>${model.state}</strong> | Expiry: ${model.expiry_date || 'None'}<br>
+        Owner role: ${model.owner_role} | Pause authority: <strong>${model.pause_authority}</strong><br>
+        Evidence valid: ${model.evidence_valid ? 'Yes' : 'No (invalidated)'} | Evidence refreshed: ${model.evidence_refreshed ? 'Yes' : 'No'}<br>
+        Restriction note: ${model.restriction_note}
+      `;
+
+      const form = document.getElementById('gatesForm');
+      form.innerHTML = '';
+      model.resumption_conditions.forEach((c, idx) => {
+        const id = `cond_${idx}`;
+        form.innerHTML += `<div><label><input type="checkbox" id="${id}" ${c.met ? 'checked' : ''}> ${c.label}</label></div>`;
+      });
+      form.innerHTML += `<div><label><input type="checkbox" id="evRefreshed" ${model.evidence_refreshed ? 'checked' : ''}> Evidence refreshed</label></div>`;
+      form.innerHTML += `<button type="button" onclick="saveGates()" style="margin-top:0.5rem;">Save resumption gates</button>`;
+
+      const events = ledgerData.entries.filter(e => e.model_id === model.model_id);
+      const tbody = document.getElementById('timeline');
+      tbody.innerHTML = '';
+      for (const e of events) {
+        const tr = document.createElement('tr');
+        tr.innerHTML = `
+          <td>${e.index}</td>
+          <td>${e.timestamp}</td>
+          <td>${e.actor_role}</td>
+          <td>${e.trigger}</td>
+          <td>${e.previous_state} -> ${e.new_state}</td>
+          <td>${e.note}</td>
+        `;
+        tbody.appendChild(tr);
+      }
+    }
+
+    function renderDetail() {
+      selectedId = document.getElementById('modelSelect').value;
+      loadAll();
+    }
+
+    async function saveGates() {
+      const model = portfolioData.models.find(m => m.model_id === selectedId);
+      const flags = model.resumption_conditions.map((_, idx) => document.getElementById(`cond_${idx}`).checked);
+      const refreshed = document.getElementById('evRefreshed').checked;
+      await fetch('/api/conditions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model_id: selectedId, conditions_met: flags, evidence_refreshed: refreshed })
+      });
+      loadAll();
+    }
+
+    loadAll();
+  </script>
+</body>
+</html>

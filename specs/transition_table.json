@@ -1,0 +1,105 @@
+{
+  "version": "0.1.0-demo",
+  "disclaimer": "Demo prototype. Sample data only, made up to show the governance concept. No real model, customer, or production data. Not a production tool.",
+  "roleRanks": {
+    "Payments Risk Lead": 2,
+    "Model Risk Owner": 2,
+    "Vendor Risk Lead": 2,
+    "Head of Model Risk": 3,
+    "Chief Risk Officer": 4,
+    "Model Risk Committee": 5
+  },
+  "transitions": [
+    {
+      "from": "PROPOSED",
+      "trigger": "approve",
+      "actorRole": "ANY_NAMED_APPROVER",
+      "to": "APPROVED",
+      "guards": ["requireExpiryDate", "requirePauseAuthority", "evidenceComplete"]
+    },
+    {
+      "from": "APPROVED",
+      "trigger": "driftSignal",
+      "actorRole": "SYSTEM_OR_RISK",
+      "to": "WATCH",
+      "guards": ["recordSignalSource"]
+    },
+    {
+      "from": "APPROVED",
+      "trigger": "vendorChangeNotice",
+      "actorRole": "SYSTEM_OR_RISK",
+      "to": "WATCH",
+      "guards": ["recordNoticeReference"]
+    },
+    {
+      "from": "WATCH",
+      "trigger": "revalidationAccepted",
+      "actorRole": "RISK_OWNER",
+      "to": "APPROVED",
+      "guards": ["notExpired", "evidenceValid"]
+    },
+    {
+      "from": "WATCH",
+      "trigger": "softThresholdPersisted",
+      "actorRole": "SYSTEM_OR_RISK",
+      "to": "RESTRICTED",
+      "guards": ["attachCondition"]
+    },
+    {
+      "from": "RESTRICTED",
+      "trigger": "incidentOrHardThreshold",
+      "actorRole": "SYSTEM_OR_RISK",
+      "to": "SUSPENDED",
+      "guards": ["invalidateEvidence", "resetResumptionChecklist"]
+    },
+    {
+      "from": "APPROVED",
+      "trigger": "pauseAuthorityInvoke",
+      "actorRole": "PAUSE_AUTHORITY_OR_HIGHER",
+      "to": "SUSPENDED",
+      "guards": ["noCommitteeRequired", "invalidateEvidence", "resetResumptionChecklist"]
+    },
+    {
+      "from": "RESTRICTED",
+      "trigger": "pauseAuthorityInvoke",
+      "actorRole": "PAUSE_AUTHORITY_OR_HIGHER",
+      "to": "SUSPENDED",
+      "guards": ["noCommitteeRequired", "invalidateEvidence", "resetResumptionChecklist"]
+    },
+    {
+      "from": "SUSPENDED",
+      "trigger": "urgencyOverride",
+      "actorRole": "ANY",
+      "to": "SUSPENDED",
+      "guards": ["alwaysRefuse", "listUnmetResumptionConditions"]
+    },
+    {
+      "from": "SUSPENDED",
+      "trigger": "resumeSignOff",
+      "actorRole": "PAUSE_AUTHORITY_OR_HIGHER",
+      "to": "RESTRICTED_OR_APPROVED",
+      "guards": ["allConditionsMet", "evidenceRefreshed", "noSelfClearance"]
+    },
+    {
+      "from": "LIVE_ANY",
+      "trigger": "materialChange",
+      "actorRole": "SYSTEM_OR_RISK",
+      "to": "AT_LEAST_WATCH",
+      "guards": ["invalidateEvidence", "preserveStricterState", "resetResumptionChecklist"]
+    },
+    {
+      "from": "LIVE_ANY",
+      "trigger": "expiryPassed",
+      "actorRole": "SYSTEM_CLOCK",
+      "to": "EXPIRED",
+      "guards": ["automaticNoHumanAction"]
+    },
+    {
+      "from": "ANY_NON_RETIRED",
+      "trigger": "retire",
+      "actorRole": "BUSINESS_AND_RISK_OWNER",
+      "to": "RETIRED",
+      "guards": ["sealHistory"]
+    }
+  ]
+}
