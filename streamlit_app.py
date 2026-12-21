@@ -17,6 +17,7 @@ from engine.machine import (
     apply_event,
     approve_proposal,
     enforce_expiry,
+    expire_delegation,
     save_resumption_gates,
     supersede_delegation,
 )
@@ -26,7 +27,20 @@ DISCLAIMER = (
     "No real model, customer, or production data. Not a production tool."
 )
 COPYRIGHT = "Copyright (c) 2026 Shreedhar Kala. Sample governance prototype; not for production use."
-SUBTITLE = "The missing state kernel between engineering signals and governance records. Not a replacement for your GRC tool."
+SUBTITLE = (
+    "The missing state kernel between engineering signals and governance records. "
+    "Not a replacement for your GRC tool."
+)
+
+REQUIRED_MODEL_ATTRS = (
+    "state",
+    "pause_authority",
+    "resume_authority",
+    "owner_name",
+    "evidence_valid",
+    "delegation",
+    "resumption_conditions",
+)
 
 st.set_page_config(page_title="Approval Lifecycle Authority", layout="wide")
 
@@ -43,6 +57,18 @@ def init_demo(is_reset: bool = False) -> None:
     st.session_state.last_result = None
     st.session_state.gate_notice = None
     st.session_state.reset_banner = "Demo reset: sample state restored." if is_reset else None
+
+
+def _session_is_compatible() -> bool:
+    models = st.session_state.get("models")
+    ledger = st.session_state.get("ledger")
+    as_of = st.session_state.get("as_of")
+    if not isinstance(models, dict) or not models or ledger is None or as_of is None:
+        return False
+    if not hasattr(ledger, "quarantined") or not hasattr(ledger, "forensic_snapshot"):
+        return False
+    first_model = next(iter(models.values()))
+    return all(hasattr(first_model, attr) for attr in REQUIRED_MODEL_ATTRS)
 
 
 def sweep_expiry() -> None:
@@ -63,7 +89,7 @@ def render_result_banner(res: dict | None) -> None:
         st.error(msg)
 
 
-if "models" not in st.session_state:
+if not _session_is_compatible():
     init_demo(is_reset=False)
 
 sweep_expiry()
@@ -114,7 +140,11 @@ portfolio_rows = [
         "Days to expiry": "No date" if m.expiry_date is None else (m.expiry_date - st.session_state.as_of).days,
         "Pause authority": m.pause_authority,
         "Resume authority": m.resume_authority,
-        "Delegation": f"{m.delegation.delegation_id} v{m.delegation.version} ({m.delegation.status})" if m.delegation else "None",
+        "Delegation": (
+            f"{m.delegation.delegation_id} v{m.delegation.version} ({m.delegation.status})"
+            if m.delegation
+            else "None"
+        ),
         "Watch / note": m.open_watch_reason,
     }
     for m in models.values()
@@ -122,17 +152,18 @@ portfolio_rows = [
 st.dataframe(portfolio_rows, width="stretch", hide_index=True)
 
 st.header("2. Model detail and delegation")
-model_ids = list(models.keys())
-if st.session_state.selected_model_id not in model_ids:
+live_models = st.session_state.models
+model_ids = list(live_models.keys())
+if st.session_state.get("selected_model_id") not in model_ids:
     st.session_state.selected_model_id = model_ids[0]
 
 selected_id = st.selectbox(
     "Select model",
     options=model_ids,
     key="selected_model_id",
-    format_func=lambda mid: f"{models[mid].name} ({models[mid].state})",
+    format_func=lambda mid: f"{live_models[mid].name} ({live_models[mid].state})",
 )
-model = models[selected_id]
+model = live_models[selected_id]
 
 m1, m2, m3, m4 = st.columns(4)
 m1.metric("State", model.state)
@@ -217,16 +248,16 @@ reval_ref = st.text_input(
 
 b1, b2, b3, b4 = st.columns(4)
 actions = [
-    (b1, "Suspend (pause authority)", "pause_authority", ""),
-    (b1, "Inject drift signal", "drift_signal", ""),
-    (b2, "Inject material change", "material_change", ""),
-    (b2, "Inject vendor change notice", "vendor_change_notice", ""),
-    (b3, "Inject incident", "incident", ""),
-    (b3, "Out-of-scope use", "out_of_scope_use", ""),
-    (b4, "Test urgency override", "urgency_override", ""),
-    (b4, "Resume sign-off", "resume_sign_off", ""),
+    (b1, "Suspend (pause authority)", "pause_authority"),
+    (b1, "Inject drift signal", "drift_signal"),
+    (b2, "Inject material change", "material_change"),
+    (b2, "Inject vendor change notice", "vendor_change_notice"),
+    (b3, "Inject incident", "incident"),
+    (b3, "Out-of-scope use", "out_of_scope_use"),
+    (b4, "Test urgency override", "urgency_override"),
+    (b4, "Resume sign-off", "resume_sign_off"),
 ]
-for col, label, trigger, _ in actions:
+for col, label, trigger in actions:
     with col:
         if st.button(label, width="stretch", disabled=ledger.quarantined):
             st.session_state.reset_banner = None
@@ -273,50 +304,52 @@ with d_col2:
         st.rerun()
 with d_col3:
     if model.delegation and st.button("Expire delegation now", width="stretch", disabled=ledger.quarantined):
-        model.delegation.expiry_date = st.session_state.as_of - timedelta(days=1)
-        model.delegation.status = "EXPIRED"
-        st.session_state.last_result = {
-            "allowed": True,
-            "previous_state": model.state,
-            "new_state": model.state,
-            "reason": f"Delegation {model.delegation.delegation_id} marked EXPIRED for testing.",
-        }
-        st.rerun()
-
-render_result_banner(st.session_state.last_result)
-
-keep_open = bool(st.session_state.last_result and not st.session_state.last_result["allowed"])
-with st.expander("Approve proposal (Rule 1 + Delegation guard)", expanded=keep_open):
-    exp_input = st.date_input("Expiry date", value=None, key=f"exp_{model.model_id}")
-    pause_auth_input = st.selectbox(
-        "Pause authority (explicit)",
-        options=[""] + roles,
-        index=0,
-        key=f"pause_auth_{model.model_id}",
-    )
-    scope_input = st.text_input(
-        "Required delegation scope (optional)",
-        value="",
-        key=f"scope_{model.model_id}",
-    )
-    ev_ref_input = st.text_input("Evidence ref / link", value="", key=f"ev_ref_{model.model_id}")
-    ev_complete = st.checkbox("Evidence package complete", value=False, key=f"ev_ok_{model.model_id}")
-    if st.button("Approve model", disabled=ledger.quarantined):
         st.session_state.reset_banner = None
-        res = approve_proposal(
+        res = expire_delegation(
             model=model,
             ledger=ledger,
             as_of=st.session_state.as_of,
             actor_role=actor_role,
-            expiry_date=exp_input,
-            pause_authority=pause_auth_input or None,
-            evidence_complete=ev_complete,
-            evidence_ref=ev_ref_input,
             actor_name=actor_name,
-            required_scope=scope_input.strip() or None,
         )
         st.session_state.last_result = asdict(res)
         st.rerun()
+
+render_result_banner(st.session_state.last_result)
+
+if model.state == "PROPOSED":
+    keep_open = bool(st.session_state.last_result and not st.session_state.last_result["allowed"])
+    with st.expander("Approve proposal (Rule 1 + Delegation guard)", expanded=keep_open):
+        exp_input = st.date_input("Expiry date", value=None, key=f"exp_{model.model_id}")
+        pause_auth_input = st.selectbox(
+            "Pause authority (explicit)",
+            options=[""] + roles,
+            index=0,
+            key=f"pause_auth_{model.model_id}",
+        )
+        scope_input = st.text_input(
+            "Required delegation scope (optional)",
+            value="",
+            key=f"scope_{model.model_id}",
+        )
+        ev_ref_input = st.text_input("Evidence ref / link", value="", key=f"ev_ref_{model.model_id}")
+        ev_complete = st.checkbox("Evidence package complete", value=False, key=f"ev_ok_{model.model_id}")
+        if st.button("Approve model", disabled=ledger.quarantined):
+            st.session_state.reset_banner = None
+            res = approve_proposal(
+                model=model,
+                ledger=ledger,
+                as_of=st.session_state.as_of,
+                actor_role=actor_role,
+                expiry_date=exp_input,
+                pause_authority=pause_auth_input or None,
+                evidence_complete=ev_complete,
+                evidence_ref=ev_ref_input,
+                actor_name=actor_name,
+                required_scope=scope_input.strip() or None,
+            )
+            st.session_state.last_result = asdict(res)
+            st.rerun()
 
 st.header("4. Ledger")
 l1, l2 = st.columns(2)

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, timedelta
 
 from engine.fixtures import Delegation, ModelRecord, STRICTNESS_RANK
 from engine.ledger import HashChainLedger
@@ -51,6 +51,12 @@ def _can_resume(model: ModelRecord, actor_role: str) -> bool:
     return actor_role in {model.resume_authority, "Model Risk Committee"}
 
 
+def _resume_authority_label(model: ModelRecord) -> str:
+    if model.resume_authority == "Model Risk Committee":
+        return "Model Risk Committee"
+    return f"{model.resume_authority} or Model Risk Committee"
+
+
 def enforce_expiry(model: ModelRecord, ledger: HashChainLedger, as_of: date) -> bool:
     if ledger.quarantined:
         return False
@@ -78,6 +84,48 @@ def enforce_expiry(model: ModelRecord, ledger: HashChainLedger, as_of: date) -> 
     return False
 
 
+def expire_delegation(
+    model: ModelRecord,
+    ledger: HashChainLedger,
+    as_of: date,
+    actor_role: str,
+    actor_name: str | None = None,
+) -> TransitionResult:
+    q = _check_quarantine(model, ledger)
+    if q:
+        return q
+
+    d = model.delegation
+    if not d:
+        return TransitionResult(False, model.state, model.state, "No delegation to expire.")
+
+    resolved_actor = (actor_name or DEFAULT_ACTOR_NAMES.get(actor_role, actor_role)).strip()
+    d.expiry_date = as_of - timedelta(days=1)
+    d.status = "EXPIRED"
+    reason = f"Delegation {d.delegation_id} v{d.version} marked EXPIRED as of {as_of.isoformat()}."
+
+    ledger.append(
+        timestamp=as_of.isoformat(),
+        model_id=model.model_id,
+        model_name=model.name,
+        actor_name=resolved_actor,
+        actor_role=actor_role,
+        delegation_id=d.delegation_id,
+        delegation_version=d.version,
+        trigger="expire_delegation",
+        previous_state=model.state,
+        new_state=model.state,
+        evidence_payload={
+            "delegation_id": d.delegation_id,
+            "version": d.version,
+            "expiry_date": d.expiry_date.isoformat(),
+        },
+        reason=reason,
+        allowed=True,
+    )
+    return TransitionResult(True, model.state, model.state, reason)
+
+
 def save_resumption_gates(
     model: ModelRecord,
     ledger: HashChainLedger,
@@ -95,10 +143,8 @@ def save_resumption_gates(
     d = model.delegation
 
     if not _can_resume(model, actor_role):
-        reason = (
-            f"Role '{actor_role}' cannot save resumption gates; requires "
-            f"{model.resume_authority} or Model Risk Committee."
-        )
+        auth_label = _resume_authority_label(model)
+        reason = f"Role '{actor_role}' cannot save resumption gates; requires {auth_label}."
         ledger.append(
             timestamp=as_of.isoformat(),
             model_id=model.model_id,
@@ -273,7 +319,7 @@ def approve_proposal(
     prev = model.state
     model.state = "APPROVED"
     model.expiry_date = expiry_date
-    model.pause_authority = pause_authority  # Explicit value only; never silently defaulted
+    model.pause_authority = pause_authority
     model.delegation = active_delegation
     model.evidence_valid = True
     model.evidence_refreshed = True
@@ -501,10 +547,8 @@ def apply_event(
 
     if trigger == "revalidate_watch":
         if not _can_resume(model, actor_role):
-            return refuse(
-                f"WATCH revalidation requires {model.resume_authority} or Model Risk Committee; "
-                f"'{actor_role}' refused."
-            )
+            auth_label = _resume_authority_label(model)
+            return refuse(f"WATCH revalidation requires {auth_label}; '{actor_role}' refused.")
         if prev != "WATCH":
             return refuse(f"Revalidation only applies to WATCH models (current: {prev}).")
         if not evidence_ref.strip():
@@ -537,10 +581,8 @@ def apply_event(
 
     if trigger == "resume_sign_off":
         if not _can_resume(model, actor_role):
-            return refuse(
-                f"Resume requires {model.resume_authority} or Model Risk Committee; "
-                f"'{actor_role}' refused."
-            )
+            auth_label = _resume_authority_label(model)
+            return refuse(f"Resume requires {auth_label}; '{actor_role}' refused.")
         d_ok, d_msg = d.validate(as_of) if d else (False, "No delegation.")
         if not d_ok:
             return refuse(f"Resume refused: {d_msg}")
@@ -551,6 +593,7 @@ def apply_event(
                     "Direct SUSPENDED -> APPROVED is forbidden; must resume to RESTRICTED first."
                 )
             model.state = "RESTRICTED"
+            model.open_watch_reason = "Resumed to RESTRICTED; awaiting re-verified gates."
             reason = "Resumed from SUSPENDED to RESTRICTED."
             ledger.append(
                 timestamp=as_of.isoformat(),
