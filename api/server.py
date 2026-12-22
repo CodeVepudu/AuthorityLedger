@@ -8,18 +8,19 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from engine.fixtures import BASE_DATE, build_demo_state
+from engine.fixtures import BASE_DATE, STATES, build_demo_state
 from engine.machine import (
+    PAUSE_AUTHORITIES,
     ROLE_RANKS,
-    STATES,
     apply_event,
     approve_proposal,
     enforce_expiry,
+    save_resumption_gates,
 )
 
 DISCLAIMER = (
-    "Demo prototype. Sample data only, made up to show the governance concept. "
-    "No real model, customer, or production data. Not a production tool."
+    "Demo only. Sample data. Role is simulated. No login. Identity is not verified. "
+    "Hash chain detects edits. It does not prove identity or authority. Not a production tool."
 )
 
 UI_DIR = Path(__file__).resolve().parent.parent / "ui"
@@ -73,7 +74,29 @@ class AuthorityStore:
                     "model_id": model.model_id,
                     "name": model.name,
                     "owner_role": model.owner_role,
+                    "owner_name": model.owner_name,
+                    "business_owner_name": model.business_owner_name,
                     "pause_authority": model.pause_authority,
+                    "resume_authority": model.resume_authority,
+                    "versions": model.versions,
+                    "approved_versions": model.approved_versions,
+                    "evidence_ref": model.evidence_ref,
+                    "evidence_date": model.evidence_date.isoformat() if model.evidence_date else None,
+                    "evidence_owner": model.evidence_owner,
+                    "evidence_expiry": model.evidence_expiry.isoformat() if model.evidence_expiry else None,
+                    "last_change": model.last_change,
+                    "executive_escalation": {
+                        "impact": model.executive_impact,
+                        "executive": model.executive_name,
+                        "direction": model.executive_direction,
+                    },
+                    "training": {
+                        "role": model.training_role,
+                        "last_training_date": model.last_training_date.isoformat() if model.last_training_date else None,
+                        "refresh_trigger": model.training_refresh_trigger,
+                        "next_due": model.next_training_due.isoformat() if model.next_training_due else None,
+                        "warning": model.training_warning(self.as_of),
+                    },
                     "state": model.state,
                     "expiry_date": model.expiry_date.isoformat()
                     if model.expiry_date
@@ -95,6 +118,7 @@ class AuthorityStore:
             "state_counts": counts,
             "next_deadline": next_deadline,
             "roles": list(ROLE_RANKS.keys()),
+            "pause_authorities": list(PAUSE_AUTHORITIES),
             "models": rows,
             "last_result": self.last_result,
         }
@@ -105,7 +129,7 @@ STORE = AuthorityStore()
 
 class AuthorityHandler(BaseHTTPRequestHandler):
     def _send_json(self, status_code: int, payload: dict[str, Any]) -> None:
-        body = json.dumps(payload, indent=2).encode("utf-8")
+        body = json.dumps(payload, indent=2, default=str).encode("utf-8")
         self.send_response(status_code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
@@ -191,7 +215,7 @@ class AuthorityHandler(BaseHTTPRequestHandler):
 
             trigger = data.get("trigger", "")
             actor_role = data.get("actor_role", model.pause_authority)
-            note = data.get("note", "")
+            note = data.get("user_reason", data.get("note", ""))
             resume_target = data.get("resume_target", "RESTRICTED")
 
             result = apply_event(
@@ -200,8 +224,16 @@ class AuthorityHandler(BaseHTTPRequestHandler):
                 as_of=STORE.as_of,
                 trigger=trigger,
                 actor_role=actor_role,
-                note=note,
+                user_reason=note,
                 resume_target=resume_target,
+                actor_name=data.get("actor_name"),
+                evidence_ref=data.get("evidence_ref", ""),
+                evidence_date=date.fromisoformat(data["evidence_date"]) if data.get("evidence_date") else None,
+                evidence_owner=data.get("evidence_owner", ""),
+                evidence_expiry=date.fromisoformat(data["evidence_expiry"]) if data.get("evidence_expiry") else None,
+                executive_impact=data.get("executive_impact", ""),
+                executive_name=data.get("executive_name"),
+                executive_direction=data.get("executive_direction"),
             )
             STORE.last_result = asdict(result)
             self._send_json(200, {"result": STORE.last_result, "portfolio": STORE.portfolio_payload()})
@@ -215,12 +247,25 @@ class AuthorityHandler(BaseHTTPRequestHandler):
                 return
 
             met_flags = data.get("conditions_met", [])
-            for idx, cond in enumerate(model.resumption_conditions):
-                if idx < len(met_flags):
-                    cond.met = bool(met_flags[idx])
-            if "evidence_refreshed" in data:
-                model.evidence_refreshed = bool(data["evidence_refreshed"])
-            self._send_json(200, STORE.portfolio_payload())
+            refs = data.get("condition_evidence_refs", [])
+            updates = [
+                (bool(met_flags[idx]) if idx < len(met_flags) else cond.met,
+                 refs[idx] if idx < len(refs) else cond.evidence_ref)
+                for idx, cond in enumerate(model.resumption_conditions)
+            ]
+            result = save_resumption_gates(
+                model=model, ledger=STORE.ledger, as_of=STORE.as_of,
+                actor_role=data.get("actor_role", "Model Risk Committee"),
+                actor_name=data.get("actor_name"), gate_updates=updates,
+                evidence_refreshed=bool(data.get("evidence_refreshed", False)),
+                user_reason=data.get("user_reason", ""),
+                evidence_ref=data.get("evidence_ref", ""),
+                evidence_date=date.fromisoformat(data["evidence_date"]) if data.get("evidence_date") else None,
+                evidence_owner=data.get("evidence_owner", ""),
+                evidence_expiry=date.fromisoformat(data["evidence_expiry"]) if data.get("evidence_expiry") else None,
+            )
+            STORE.last_result = asdict(result)
+            self._send_json(200, {"result": STORE.last_result, "portfolio": STORE.portfolio_payload()})
             return
 
         if path == "/api/approve":
@@ -234,7 +279,7 @@ class AuthorityHandler(BaseHTTPRequestHandler):
             expiry_date = date.fromisoformat(expiry_raw) if expiry_raw else None
             pause_authority = data.get("pause_authority")
             evidence_complete = bool(data.get("evidence_complete", False))
-            actor_role = data.get("actor_role", "Chief Risk Officer")
+            actor_role = data.get("actor_role", "Model Risk Committee")
 
             result = approve_proposal(
                 model=model,
@@ -244,6 +289,16 @@ class AuthorityHandler(BaseHTTPRequestHandler):
                 expiry_date=expiry_date,
                 pause_authority=pause_authority,
                 evidence_complete=evidence_complete,
+                evidence_ref=data.get("evidence_ref", ""),
+                actor_name=data.get("actor_name"),
+                required_scope=data.get("required_scope"),
+                user_reason=data.get("user_reason", ""),
+                evidence_date=date.fromisoformat(data["evidence_date"]) if data.get("evidence_date") else None,
+                evidence_owner=data.get("evidence_owner", ""),
+                evidence_expiry=date.fromisoformat(data["evidence_expiry"]) if data.get("evidence_expiry") else None,
+                executive_impact=data.get("executive_impact", ""),
+                executive_name=data.get("executive_name"),
+                executive_direction=data.get("executive_direction"),
             )
             STORE.last_result = asdict(result)
             self._send_json(200, {"result": STORE.last_result, "portfolio": STORE.portfolio_payload()})
