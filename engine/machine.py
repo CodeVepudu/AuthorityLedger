@@ -233,6 +233,21 @@ def _set_executive(model, impact, executive, direction) -> list[str]:
     return []
 
 
+def _record_executive_submission(model, impact, executive, direction) -> None:
+    """Record submitted executive fields even when the action is refused.
+
+    Blank name or direction does not erase a previously recorded value.
+    Impact is recorded as submitted so a refused substantial action still
+    shows Substantial in the ledger, not Not assessed.
+    """
+    if impact:
+        model.executive_impact = impact.strip()
+    if executive is not None and executive.strip():
+        model.executive_name = executive.strip()
+    if direction is not None and direction.strip():
+        model.executive_direction = direction.strip()
+
+
 def enforce_expiry(model: ModelRecord, ledger: HashChainLedger, as_of: date) -> bool:
     if ledger.quarantined:
         return False
@@ -328,8 +343,15 @@ def save_resumption_gates(
                     return _refuse(model, ledger, as_of, actor_role, actor, "save_gates", prev,
                                    f"Time gate '{cond.label}' has {elapsed}/{cond.time_gate_days} simulated days elapsed.",
                                    user_reason)
+    # If refreshed is checked but no new package fields were entered and the
+    # existing package is already valid, keep the existing package. This
+    # avoids blocking an unrelated gate change on retyping known evidence.
+    merged_ref = evidence_ref.strip() or model.evidence_ref
+    merged_date = evidence_date or model.evidence_date
+    merged_owner = evidence_owner.strip() or model.evidence_owner
+    merged_expiry = evidence_expiry or model.evidence_expiry
     if evidence_refreshed:
-        missing = validate_evidence_package(model, as_of, evidence_ref, evidence_date, evidence_owner, evidence_expiry)
+        missing = validate_evidence_package(model, as_of, merged_ref, merged_date, merged_owner, merged_expiry)
         if missing:
             return _refuse(model, ledger, as_of, actor_role, actor, "save_gates", prev,
                            "Evidence cannot be marked refreshed; missing or invalid: " + ", ".join(missing) + ".",
@@ -341,17 +363,15 @@ def save_resumption_gates(
         if not wants_met and cond.time_gate_days > 0:
             cond.started_on = None
     if evidence_refreshed:
-        model.evidence_ref = evidence_ref.strip()
-        model.evidence_date = evidence_date
-        model.evidence_owner = evidence_owner.strip()
-        model.evidence_expiry = evidence_expiry
+        model.evidence_ref = merged_ref
+        model.evidence_date = merged_date
+        model.evidence_owner = merged_owner
+        model.evidence_expiry = merged_expiry
         model.evidence_valid = True
         model.evidence_refreshed = True
-    else:
-        model.evidence_refreshed = False
-        # Unchecking refreshed withdraws the claim that current evidence is fresh.
-        if evidence_ref or model.evidence_ref:
-            model.evidence_valid = False
+    # Unchecked means no new refresh claim in this save. Preserve existing
+    # evidence validity so an unrelated gate change is not blocked or
+    # silently downgraded. Change events still invalidate evidence.
     if model.state == "APPROVED" and (_open_gates(model) or not model.evidence_valid):
         model.state = "WATCH"
         model.open_watch_reason = "Gate opened or evidence withdrawn; full approval no longer stands."
@@ -373,6 +393,7 @@ def approve_proposal(
         return q
     actor = _actor(actor_role, actor_name)
     prev = model.state
+    _record_executive_submission(model, executive_impact, executive_name, executive_direction)
     active = delegation or model.delegation
     missing: list[str] = []
     if prev != "PROPOSED":
@@ -475,6 +496,8 @@ def apply_event(
     enforce_expiry(model, ledger, as_of)
     actor = _actor(actor_role, actor_name)
     prev = model.state
+
+    _record_executive_submission(model, executive_impact, executive_name, executive_direction)
 
     def refuse(reason, trigger_name=None, missing=None):
         return _refuse(model, ledger, as_of, actor_role, actor, trigger_name or trigger,

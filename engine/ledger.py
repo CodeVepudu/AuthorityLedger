@@ -5,6 +5,7 @@ from dataclasses import asdict, dataclass, field
 import hashlib
 import json
 from typing import Any
+from datetime import datetime, timedelta
 
 
 def canonical_hash(payload: dict[str, Any]) -> str:
@@ -12,23 +13,25 @@ def canonical_hash(payload: dict[str, Any]) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
+# trigger -> (allowed phrase, refused phrase). Phrases read naturally before
+# "by <actor>", for example "suspended by Elena" and "attempted suspend by Elena".
 ACTION_VERBS = {
-    "fixture_seed": "seeded",
-    "clock_expiry": "expired",
-    "expire_delegation": "expired delegation for",
-    "supersede_delegation": "superseded delegation for",
-    "save_gates": "saved gates for",
-    "approve_proposal": "approved",
-    "drift_signal": "reported drift for",
-    "vendor_change_notice": "reported vendor change for",
-    "material_change": "reported material change for",
-    "out_of_scope_use": "restricted",
-    "incident": "suspended after incident",
-    "pause_authority": "suspended",
-    "urgency_override": "attempted urgency override for",
-    "urgency_override_refused": "attempted urgency override for",
-    "revalidate_watch": "revalidated",
-    "resume_sign_off": "resumed",
+    "fixture_seed": ("seeded", "attempted seed for"),
+    "clock_expiry": ("expired", "attempted expiry for"),
+    "expire_delegation": ("expired delegation for", "attempted delegation expiry for"),
+    "supersede_delegation": ("superseded delegation for", "attempted delegation supersede for"),
+    "save_gates": ("saved gates for", "attempted gate save for"),
+    "approve_proposal": ("approved", "attempted approval for"),
+    "drift_signal": ("reported drift for", "attempted drift report for"),
+    "vendor_change_notice": ("reported vendor change for", "attempted vendor change report for"),
+    "material_change": ("reported material change for", "attempted material change report for"),
+    "out_of_scope_use": ("restricted", "attempted restriction for"),
+    "incident": ("suspended after incident", "attempted incident suspend for"),
+    "pause_authority": ("suspended", "attempted suspend for"),
+    "urgency_override": ("attempted urgency override for", "attempted urgency override for"),
+    "urgency_override_refused": ("attempted urgency override for", "attempted urgency override for"),
+    "revalidate_watch": ("revalidated", "attempted revalidation for"),
+    "resume_sign_off": ("resumed", "attempted resume for"),
 }
 
 
@@ -64,8 +67,10 @@ class LedgerEntry:
 
     @property
     def action_verb(self) -> str:
-        verb = ACTION_VERBS.get(self.trigger, "acted on")
-        return verb if self.allowed else f"attempted to {verb}"
+        allowed_verb, refused_verb = ACTION_VERBS.get(
+            self.trigger, ("acted on", "attempted action on")
+        )
+        return allowed_verb if self.allowed else refused_verb
 
     @property
     def delegation_label(self) -> str:
@@ -118,9 +123,22 @@ class HashChainLedger:
         executive_escalation: dict[str, str] | None = None,
         training_warning: str = "",
     ) -> LedgerEntry:
-        # A date alone is not a full timestamp. Normalise legacy callers.
+        # Simulated timestamps are monotonic. Each entry gets a distinct
+        # simulated minute so same-day entries do not all read as midnight.
         if len(timestamp) == 10:
             timestamp = f"{timestamp}T00:00:00+00:00"
+        try:
+            candidate = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+        except ValueError:
+            candidate = datetime.fromisoformat("2026-12-20T00:00:00+00:00")
+        if self.entries:
+            try:
+                last = datetime.fromisoformat(self.entries[-1].timestamp.replace("Z", "+00:00"))
+            except ValueError:
+                last = candidate
+            if candidate <= last:
+                candidate = last + timedelta(minutes=1)
+        timestamp = candidate.isoformat()
         prev_hash = self.entries[-1].entry_hash if self.entries else self.GENESIS_HASH
         evidence_hash = canonical_hash(evidence_payload)
         index = len(self.entries) + 1
