@@ -2,28 +2,16 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import date, timedelta
+from typing import Any
 
 from engine.ledger import HashChainLedger
 
-STATES = (
-    "PROPOSED",
-    "APPROVED",
-    "WATCH",
-    "RESTRICTED",
-    "SUSPENDED",
-    "EXPIRED",
-    "RETIRED",
-)
-
+STATES = ("PROPOSED", "APPROVED", "WATCH", "RESTRICTED", "SUSPENDED", "EXPIRED", "RETIRED")
 STRICTNESS_RANK = {
-    "APPROVED": 0,
-    "PROPOSED": 1,
-    "WATCH": 2,
-    "RESTRICTED": 3,
-    "EXPIRED": 4,
-    "SUSPENDED": 5,
-    "RETIRED": 6,
+    "APPROVED": 0, "PROPOSED": 1, "WATCH": 2, "RESTRICTED": 3,
+    "EXPIRED": 4, "SUSPENDED": 5, "RETIRED": 6,
 }
+VERSION_KEYS = ("model", "data", "prompt_tool", "vendor", "threshold")
 
 
 @dataclass
@@ -34,21 +22,15 @@ class Delegation:
     delegate: str
     scope: list[str]
     expiry_date: date
-    status: str = "ACTIVE"  # ACTIVE, EXPIRED, SUPERSEDED
+    status: str = "ACTIVE"
 
     def validate(self, as_of: date, required_scope: str | None = None) -> tuple[bool, str]:
         if self.status == "SUPERSEDED":
             return False, f"Delegation {self.delegation_id} v{self.version} is superseded."
         if self.status == "EXPIRED" or self.expiry_date < as_of:
-            return (
-                False,
-                f"Delegation {self.delegation_id} v{self.version} expired on {self.expiry_date.isoformat()}.",
-            )
+            return False, f"Delegation {self.delegation_id} v{self.version} expired on {self.expiry_date.isoformat()}."
         if required_scope and required_scope not in self.scope:
-            return (
-                False,
-                f"Delegation {self.delegation_id} v{self.version} is out of scope for '{required_scope}'.",
-            )
+            return False, f"Delegation {self.delegation_id} v{self.version} is out of scope for '{required_scope}'."
         return True, "Delegation valid."
 
 
@@ -76,165 +58,140 @@ class ModelRecord:
     evidence_refreshed: bool = False
     delegation: Delegation | None = None
     resumption_conditions: list[ResumptionCondition] = field(default_factory=list)
+    business_owner_name: str = ""
+    business_owner_role: str = "Business Owner"
+    versions: dict[str, str] = field(default_factory=lambda: {k: "v1.0" for k in VERSION_KEYS})
+    approved_versions: dict[str, str] = field(default_factory=dict)
+    evidence_date: date | None = None
+    evidence_owner: str = ""
+    evidence_expiry: date | None = None
+    invalidated_evidence_refs: list[str] = field(default_factory=list)
+    last_change: dict[str, Any] = field(default_factory=dict)
+    executive_impact: str = "Not assessed"
+    executive_name: str = ""
+    executive_direction: str = ""
+    training_role: str = ""
+    last_training_date: date | None = None
+    training_refresh_trigger: str = "12 months"
+    next_training_due: date | None = None
+
+    @property
+    def owner_role(self) -> str:
+        return self.pause_authority
+
+    @property
+    def restriction_note(self) -> str:
+        return self.open_watch_reason
+
+    def training_warning(self, as_of: date) -> str:
+        if self.next_training_due and self.next_training_due < as_of:
+            return (
+                f"Training refresh overdue for {self.training_role or 'assigned role'}: "
+                f"last {self.last_training_date}, trigger {self.training_refresh_trigger}, "
+                f"due {self.next_training_due.isoformat()}."
+            )
+        return ""
 
 
 BASE_DATE = date(2026, 12, 20)
 
 
+def _versions(model: str, data: str, prompt: str, vendor: str, threshold: str) -> dict[str, str]:
+    return {"model": model, "data": data, "prompt_tool": prompt, "vendor": vendor, "threshold": threshold}
+
+
 def build_demo_state(as_of: date = BASE_DATE) -> tuple[dict[str, ModelRecord], HashChainLedger]:
     ledger = HashChainLedger()
-
     delegations = {
-        "payments": Delegation(
-            delegation_id="DEL-PAY",
-            version=3,
-            grantor="Model Risk Committee",
-            delegate="Elena Vance",
-            scope=["card_fraud_scoring", "ach_risk_check"],
-            expiry_date=as_of + timedelta(days=90),
-            status="ACTIVE",
-        ),
-        "credit": Delegation(
-            delegation_id="DEL-CRD",
-            version=2,
-            grantor="Model Risk Committee",
-            delegate="Marcus Chen",
-            scope=["retail_credit_limit"],
-            expiry_date=as_of + timedelta(days=60),
-            status="ACTIVE",
-        ),
-        "vendor": Delegation(
-            delegation_id="DEL-VND",
-            version=1,
-            grantor="Model Risk Committee",
-            delegate="Priya Nair",
-            scope=["invoice_ocr"],
-            expiry_date=as_of + timedelta(days=45),
-            status="ACTIVE",
-        ),
-        "collections": Delegation(
-            delegation_id="DEL-COL",
-            version=1,
-            grantor="Model Risk Committee",
-            delegate="David Kim",
-            scope=["collections_triage"],
-            expiry_date=as_of + timedelta(days=30),
-            status="ACTIVE",
-        ),
+        "payments": Delegation("DEL-PAY", 3, "Model Risk Committee", "Elena Vance", ["card_fraud_scoring", "ach_risk_check"], as_of + timedelta(days=90)),
+        "credit": Delegation("DEL-CRD", 2, "Model Risk Committee", "Marcus Chen", ["retail_credit_limit"], as_of + timedelta(days=60)),
+        "vendor": Delegation("DEL-VND", 1, "Model Risk Committee", "Priya Nair", ["invoice_ocr"], as_of + timedelta(days=45)),
+        "collections": Delegation("DEL-COL", 1, "Model Risk Committee", "David Kim", ["collections_triage"], as_of + timedelta(days=30)),
     }
-
     models = {
         "payments_fraud": ModelRecord(
-            model_id="payments_fraud",
-            name="Payments fraud model",
-            state="APPROVED",
-            expiry_date=as_of + timedelta(days=25),
-            pause_authority="Payments Risk Lead",
-            resume_authority="Model Risk Committee",
-            owner_name="Elena Vance",
-            evidence_valid=True,
-            evidence_ref="ev://payments/v3-signoff",
-            evidence_refreshed=True,
-            delegation=delegations["payments"],
+            model_id="payments_fraud", name="Payments fraud model", state="APPROVED",
+            expiry_date=as_of + timedelta(days=25), pause_authority="Payments Risk Lead",
+            resume_authority="Model Risk Committee", owner_name="Elena Vance",
+            business_owner_name="Payments Business Owner", evidence_valid=True,
+            evidence_ref="EV-PAY-2026-001", evidence_refreshed=True,
+            evidence_date=as_of - timedelta(days=5), evidence_owner="Elena Vance",
+            evidence_expiry=as_of + timedelta(days=60), delegation=delegations["payments"],
+            versions=_versions("v3.2", "v2026.12", "v1.4", "v2.1", "v1.3"),
+            training_role="Payments Risk Lead", last_training_date=as_of - timedelta(days=90),
+            training_refresh_trigger="12 months", next_training_due=as_of + timedelta(days=275),
             resumption_conditions=[
-                ResumptionCondition("PSI drift below threshold", met=True, evidence_ref="ev://psi-ok"),
-                ResumptionCondition(
-                    "Drift stability window (7 days)",
-                    met=True,
-                    evidence_ref="ev://drift-7d",
-                    time_gate_days=7,
-                    started_on=as_of - timedelta(days=10),
-                ),
+                ResumptionCondition("PSI drift below threshold", True, "EV-PAY-PSI-001"),
+                ResumptionCondition("Drift stability window (7 days)", True, "EV-PAY-DRIFT-001", 7, as_of - timedelta(days=10)),
             ],
         ),
         "credit_scoring": ModelRecord(
-            model_id="credit_scoring",
-            name="Credit scoring model",
-            state="WATCH",
-            expiry_date=as_of + timedelta(days=40),
-            pause_authority="Model Risk Owner",
-            resume_authority="Model Risk Committee",
-            owner_name="Marcus Chen",
-            open_watch_reason="Population shift detected on recent batch",
-            evidence_valid=False,
-            evidence_ref="ev://credit/stale",
-            evidence_refreshed=False,
-            delegation=delegations["credit"],
+            model_id="credit_scoring", name="Credit scoring model", state="WATCH",
+            expiry_date=as_of + timedelta(days=40), pause_authority="Model Risk Owner",
+            resume_authority="Model Risk Committee", owner_name="Marcus Chen",
+            business_owner_name="Retail Credit Business Owner",
+            open_watch_reason="Population shift detected on recent batch", evidence_valid=False,
+            evidence_ref="EV-CRD-2026-001", evidence_date=as_of - timedelta(days=45),
+            evidence_owner="Marcus Chen", evidence_expiry=as_of - timedelta(days=1),
+            invalidated_evidence_refs=["EV-CRD-2026-001"], delegation=delegations["credit"],
+            versions=_versions("v2.0", "v2026.11", "v1.0", "v1.0", "v1.1"),
+            training_role="Model Risk Owner", last_training_date=as_of - timedelta(days=400),
+            training_refresh_trigger="role change", next_training_due=as_of - timedelta(days=35),
             resumption_conditions=[
-                ResumptionCondition("Revalidation memo attached", met=False, evidence_ref=""),
-                ResumptionCondition(
-                    "Drift stability window (7 days)",
-                    met=False,
-                    evidence_ref="",
-                    time_gate_days=7,
-                    started_on=None,
-                ),
+                ResumptionCondition("Revalidation memo attached"),
+                ResumptionCondition("Drift stability window (7 days)", time_gate_days=7),
             ],
         ),
         "vendor_doc_ai": ModelRecord(
-            model_id="vendor_doc_ai",
-            name="Vendor document AI",
-            state="RESTRICTED",
-            expiry_date=as_of + timedelta(days=12),
-            pause_authority="Vendor Risk Lead",
-            resume_authority="Model Risk Committee",
-            owner_name="Priya Nair",
-            open_watch_reason="Limited to invoice OCR pending vendor addendum",
-            evidence_valid=True,
-            evidence_ref="ev://vendor/addendum-draft",
-            evidence_refreshed=False,
-            delegation=delegations["vendor"],
+            model_id="vendor_doc_ai", name="Vendor document AI", state="RESTRICTED",
+            expiry_date=as_of + timedelta(days=12), pause_authority="Vendor Risk Lead",
+            resume_authority="Model Risk Committee", owner_name="Priya Nair",
+            business_owner_name="Operations Business Owner",
+            open_watch_reason="Limited to invoice OCR pending vendor addendum", evidence_valid=False,
+            evidence_ref="EV-VND-2026-001", evidence_date=as_of - timedelta(days=20),
+            evidence_owner="Priya Nair", evidence_expiry=as_of + timedelta(days=20),
+            invalidated_evidence_refs=["EV-VND-2026-001"], delegation=delegations["vendor"],
+            versions=_versions("v1.6", "v2026.12", "v2.0", "v4.2", "v1.0"),
+            training_role="Vendor Risk Lead", last_training_date=as_of - timedelta(days=180),
+            training_refresh_trigger="tool change", next_training_due=as_of + timedelta(days=185),
             resumption_conditions=[
-                ResumptionCondition("Vendor addendum signed", met=False, evidence_ref=""),
-                ResumptionCondition(
-                    "Drift stability window (7 days)",
-                    met=False,
-                    evidence_ref="",
-                    time_gate_days=7,
-                    started_on=None,
-                ),
+                ResumptionCondition("Vendor addendum signed"),
+                ResumptionCondition("Drift stability window (7 days)", time_gate_days=7),
             ],
         ),
         "collections_triage": ModelRecord(
-            model_id="collections_triage",
-            name="Collections triage assistant",
-            state="PROPOSED",
-            expiry_date=None,
-            pause_authority="Model Risk Owner",
-            resume_authority="Model Risk Committee",
-            owner_name="David Kim",
-            evidence_valid=False,
+            model_id="collections_triage", name="Collections triage assistant", state="PROPOSED",
+            expiry_date=None, pause_authority="Model Risk Owner",
+            resume_authority="Model Risk Committee", owner_name="David Kim",
+            business_owner_name="Collections Business Owner", evidence_valid=False,
             delegation=delegations["collections"],
+            versions=_versions("v0.9", "v2026.12", "v0.8", "v1.0", "v0.5"),
+            training_role="Model Risk Owner", last_training_date=as_of - timedelta(days=380),
+            training_refresh_trigger="12 months", next_training_due=as_of - timedelta(days=15),
             resumption_conditions=[
-                ResumptionCondition("Initial validation report", met=False, evidence_ref=""),
-                ResumptionCondition(
-                    "Drift stability window (7 days)",
-                    met=False,
-                    evidence_ref="",
-                    time_gate_days=7,
-                    started_on=None,
-                ),
+                ResumptionCondition("Initial validation report"),
+                ResumptionCondition("Drift stability window (7 days)", time_gate_days=7),
             ],
         ),
     }
-
-    for m in models.values():
-        d_id = m.delegation.delegation_id if m.delegation else None
-        d_ver = m.delegation.version if m.delegation else None
+    for model in models.values():
+        if model.state == "APPROVED":
+            model.approved_versions = dict(model.versions)
+        d = model.delegation
         ledger.append(
-            timestamp=as_of.isoformat(),
-            model_id=m.model_id,
-            model_name=m.name,
-            actor_name=m.owner_name,
-            actor_role=m.pause_authority,
-            delegation_id=d_id,
-            delegation_version=d_ver,
-            trigger="fixture_seed",
-            previous_state="PROPOSED",
-            new_state=m.state,
-            evidence_payload={"seed": m.model_id, "state": m.state, "evidence_ref": m.evidence_ref},
-            reason="Initial deterministic fixture state",
-            allowed=True,
+            timestamp=f"{as_of.isoformat()}T00:00:00+00:00",
+            model_id=model.model_id, model_name=model.name,
+            actor_name=model.owner_name, actor_role=model.pause_authority,
+            delegation_id=d.delegation_id if d else None,
+            delegation_version=d.version if d else None,
+            trigger="fixture_seed", previous_state="PROPOSED", new_state=model.state,
+            evidence_payload={"seed": model.model_id, "state": model.state, "sample_data": True},
+            reason="Initial deterministic sample fixture state.",
+            authority_basis="Sample fixture only. Role is simulated and identity is not verified.",
+            evidence_ref=model.evidence_ref,
+            evidence_date=model.evidence_date.isoformat() if model.evidence_date else None,
+            evidence_owner=model.evidence_owner,
+            evidence_expiry=model.evidence_expiry.isoformat() if model.evidence_expiry else None,
+            versions=model.versions, allowed=True,
         )
-
     return models, ledger

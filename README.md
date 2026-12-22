@@ -1,17 +1,21 @@
 # Approval Lifecycle Authority
 
-Copyright (c) 2026 Shreedhar Kala. All rights reserved.
+Copyright (c) 2026 Sreedhar Kala. All rights reserved.
 
-The missing state kernel between engineering signals and governance records. Not a replacement for your GRC tool.
+Approval lifecycle demo with sample data. Not a replacement for your GRC tool.
 
-Demo prototype. Sample data only, made up to show the governance concept. No real model, customer, or production data. Not a production tool.
+Demo only. Sample data. Role is simulated. No login. Identity is not verified.
+Hash chain detects edits to hashed records. It does not prove identity or authority.
+Not a production tool and not a compliance claim.
 
 ## Governance Framework
 
 - Seven defined states (`PROPOSED` through `RETIRED`) governed by fixed transition rules.
 - Precedence for material changes, pause-authority enforcement, and non-overrideable urgency triggers.
 - Tamper-evident, SHA-256 hash-chained ledger for transition auditability.
-- Focused strictly on the authority kernel and accountability gaps, without GRC tool integration, drift calculation, or real-time telemetry.
+- Full APPROVED requires all gates met, fresh evidence with ref format, date, owner, and future expiry, valid delegation, and a recorded reason.
+- Vendor, material, drift, incident, and out of scope changes invalidate evidence and gates and record old to new version.
+- Focused strictly on the authority kernel and accountability gaps, without GRC tool integration, drift calculation, or real time telemetry.
 
 ## Repository Structure
 

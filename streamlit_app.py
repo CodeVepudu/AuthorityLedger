@@ -13,6 +13,7 @@ if str(ROOT) not in sys.path:
 
 from engine.fixtures import BASE_DATE, build_demo_state
 from engine.machine import (
+    PAUSE_AUTHORITIES,
     ROLE_RANKS,
     apply_event,
     approve_proposal,
@@ -23,14 +24,12 @@ from engine.machine import (
 )
 
 DISCLAIMER = (
-    "Demo prototype. Sample data only, made up to show the governance concept. "
-    "No real model, customer, or production data. Not a production tool."
+    "Demo only. Sample data. Role is simulated. No login. Identity is not verified. "
+    "Hash chain detects edits to hashed records. It does not prove identity or authority. "
+    "Not a production tool and not a compliance claim."
 )
-COPYRIGHT = "Copyright (c) 2026 Shreedhar Kala. Sample governance prototype; not for production use."
-SUBTITLE = (
-    "The missing state kernel between engineering signals and governance records. "
-    "Not a replacement for your GRC tool."
-)
+COPYRIGHT = "Copyright (c) 2026 Sreedhar Kala. Sample governance prototype; not for production use."
+SUBTITLE = "Approval lifecycle demo with sample data. Not a replacement for your GRC tool."
 
 REQUIRED_MODEL_ATTRS = (
     "state",
@@ -38,6 +37,8 @@ REQUIRED_MODEL_ATTRS = (
     "resume_authority",
     "owner_name",
     "evidence_valid",
+    "versions",
+    "business_owner_name",
     "delegation",
     "resumption_conditions",
 )
@@ -46,6 +47,10 @@ st.set_page_config(page_title="Approval Lifecycle Authority", layout="wide")
 
 
 def init_demo(is_reset: bool = False) -> None:
+    epoch = int(st.session_state.get("widget_epoch", 0)) + (1 if is_reset else 0)
+    for key in list(st.session_state.keys()):
+        del st.session_state[key]
+    st.session_state.widget_epoch = epoch
     as_of = BASE_DATE
     models, ledger = build_demo_state(as_of)
     for model in models.values():
@@ -56,7 +61,9 @@ def init_demo(is_reset: bool = False) -> None:
     st.session_state.selected_model_id = "payments_fraud"
     st.session_state.last_result = None
     st.session_state.gate_notice = None
-    st.session_state.reset_banner = "Demo reset: sample state restored." if is_reset else None
+    st.session_state.reset_banner = "Demo reset: sample state, acting role, and acting person restored." if is_reset else None
+    st.session_state.actor_role = "Model Risk Committee"
+    st.session_state.actor_name = "Committee Chair"
 
 
 def _session_is_compatible() -> bool:
@@ -145,6 +152,9 @@ portfolio_rows = [
             if m.delegation
             else "None"
         ),
+        "Business owner": m.business_owner_name,
+        "Versions": ", ".join(f"{k} {v}" for k, v in m.versions.items()),
+        "Evidence": m.evidence_ref or "None",
         "Watch / note": m.open_watch_reason,
     }
     for m in models.values()
@@ -180,16 +190,49 @@ if model.delegation:
     )
 
 roles = list(ROLE_RANKS.keys())
-actor_role = st.selectbox(
-    "Acting role",
-    options=roles,
-    key=f"actor_role_{model.model_id}",
+
+def _role_changed() -> None:
+    defaults = {
+        "Model Risk Committee": "Committee Chair", "Business Owner": model.business_owner_name,
+        "Payments Risk Lead": "Elena Vance", "Vendor Risk Lead": "Priya Nair",
+        "Model Risk Owner": "Marcus Chen", "ML Engineer": "Samir Patel",
+    }
+    st.session_state.actor_name = defaults.get(st.session_state.actor_role, st.session_state.actor_role)
+
+actor_role = st.selectbox("Acting role (simulated)", options=roles, key="actor_role", on_change=_role_changed)
+actor_name = st.text_input("Acting person (simulated, not verified)", key="actor_name")
+user_reason = st.text_input(
+    "Reason for next action (required, at least 10 characters)",
+    key=f"user_reason_{st.session_state.widget_epoch}",
+    placeholder="Why is this action being taken?",
 )
-actor_name = st.text_input(
-    "Acting person (optional)",
-    value=model.owner_name,
-    key=f"actor_name_{model.model_id}",
+st.caption(
+    f"Business owner: {model.business_owner_name} ({model.business_owner_role}) | "
+    f"Versions: " + ", ".join(f"{k} {v}" for k, v in model.versions.items())
 )
+if model.approved_versions:
+    st.caption("Approved versions: " + ", ".join(f"{k} {v}" for k, v in model.approved_versions.items()))
+if model.last_change:
+    c = model.last_change
+    st.caption(f"Last change: {c.get('trigger')} on {c.get('date')}, {c.get('version_field')} {c.get('old_version')} to {c.get('new_version')}, reported by {c.get('reported_by')}.")
+st.caption(
+    f"Evidence: {model.evidence_ref or 'none'} | Date: {model.evidence_date or 'none'} | "
+    f"Owner: {model.evidence_owner or 'none'} | Expiry: {model.evidence_expiry or 'none'}"
+)
+training_warning = model.training_warning(st.session_state.as_of)
+st.caption(
+    f"Training: {model.training_role}, last {model.last_training_date}, "
+    f"refresh trigger {model.training_refresh_trigger}, next due {model.next_training_due}."
+)
+if training_warning:
+    st.warning(training_warning)
+exec_c1, exec_c2, exec_c3 = st.columns(3)
+with exec_c1:
+    executive_impact = st.selectbox("Executive impact", ["Not assessed", "Low", "Substantial"], key=f"exec_impact_{model.model_id}_{st.session_state.widget_epoch}")
+with exec_c2:
+    executive_name = st.text_input("Executive name", value=model.executive_name, key=f"exec_name_{model.model_id}_{st.session_state.widget_epoch}")
+with exec_c3:
+    executive_direction = st.text_input("Executive direction", value=model.executive_direction, key=f"exec_dir_{model.model_id}_{st.session_state.widget_epoch}")
 
 st.subheader("Resumption gates")
 gate_inputs = []
@@ -199,21 +242,31 @@ for idx, cond in enumerate(model.resumption_conditions):
         met_val = st.checkbox(
             f"{cond.label} (enforced: {'MET' if cond.met else 'OPEN'})",
             value=cond.met,
-            key=f"gate_met_{model.model_id}_{idx}_{model.state}_{model.evidence_valid}",
+            key=f"gate_met_{model.model_id}_{idx}_{st.session_state.widget_epoch}",
         )
     with gc2:
         ref_val = st.text_input(
             f"Evidence ref / link ({cond.label})",
             value=cond.evidence_ref,
-            key=f"gate_ref_{model.model_id}_{idx}",
+            key=f"gate_ref_{model.model_id}_{idx}_{st.session_state.widget_epoch}",
         )
     gate_inputs.append((met_val, ref_val))
 
 refreshed = st.checkbox(
     "Evidence refreshed",
     value=model.evidence_refreshed,
-    key=f"refreshed_{model.model_id}_{model.state}_{model.evidence_valid}",
+    key=f"refreshed_{model.model_id}_{st.session_state.widget_epoch}",
 )
+
+ev_c1, ev_c2, ev_c3, ev_c4 = st.columns(4)
+with ev_c1:
+    gate_evidence_ref = st.text_input("Fresh evidence ref", value="", key=f"gate_ev_ref_{model.model_id}_{st.session_state.widget_epoch}", placeholder="EV-2026-001")
+with ev_c2:
+    gate_evidence_date = st.date_input("Evidence date", value=st.session_state.as_of, key=f"gate_ev_date_{model.model_id}_{st.session_state.widget_epoch}")
+with ev_c3:
+    gate_evidence_owner = st.text_input("Evidence owner", value="", key=f"gate_ev_owner_{model.model_id}_{st.session_state.widget_epoch}")
+with ev_c4:
+    gate_evidence_expiry = st.date_input("Evidence expiry", value=st.session_state.as_of + timedelta(days=90), key=f"gate_ev_expiry_{model.model_id}_{st.session_state.widget_epoch}")
 
 if st.button("Save resumption gates", disabled=ledger.quarantined):
     st.session_state.reset_banner = None
@@ -225,7 +278,13 @@ if st.button("Save resumption gates", disabled=ledger.quarantined):
         actor_name=actor_name,
         gate_updates=gate_inputs,
         evidence_refreshed=refreshed,
+        user_reason=user_reason,
+        evidence_ref=gate_evidence_ref,
+        evidence_date=gate_evidence_date,
+        evidence_owner=gate_evidence_owner,
+        evidence_expiry=gate_evidence_expiry,
     )
+    st.session_state.widget_epoch += 1
     st.session_state.last_result = asdict(res)
     st.session_state.gate_notice = res.reason if res.allowed else None
     st.rerun()
@@ -241,10 +300,12 @@ resume_target = st.radio(
     key=f"resume_target_{model.model_id}",
 )
 reval_ref = st.text_input(
-    "WATCH revalidation evidence ref",
-    value=model.evidence_ref,
-    key=f"reval_ref_{model.model_id}",
+    "WATCH revalidation fresh evidence ref",
+    value="",
+    key=f"reval_ref_{model.model_id}_{st.session_state.widget_epoch}",
+    placeholder="EV-2026-002",
 )
+st.caption("Revalidation uses the evidence date, owner, and expiry fields above.")
 
 b1, b2, b3, b4 = st.columns(4)
 actions = [
@@ -271,7 +332,15 @@ for col, label, trigger in actions:
                 resume_target=resume_target,
                 actor_name=actor_name,
                 evidence_ref=reval_ref,
+                user_reason=user_reason,
+                evidence_date=gate_evidence_date,
+                evidence_owner=gate_evidence_owner,
+                evidence_expiry=gate_evidence_expiry,
+                executive_impact=executive_impact,
+                executive_name=executive_name,
+                executive_direction=executive_direction,
             )
+            st.session_state.widget_epoch += 1
             st.session_state.last_result = asdict(res)
             st.rerun()
 
@@ -287,7 +356,15 @@ with d_col1:
             actor_role=actor_role,
             actor_name=actor_name,
             evidence_ref=reval_ref,
+            user_reason=user_reason,
+            evidence_date=gate_evidence_date,
+            evidence_owner=gate_evidence_owner,
+            evidence_expiry=gate_evidence_expiry,
+            executive_impact=executive_impact,
+            executive_name=executive_name,
+            executive_direction=executive_direction,
         )
+        st.session_state.widget_epoch += 1
         st.session_state.last_result = asdict(res)
         st.rerun()
 with d_col2:
@@ -299,7 +376,9 @@ with d_col2:
             as_of=st.session_state.as_of,
             actor_role=actor_role,
             actor_name=actor_name,
+            user_reason=user_reason,
         )
+        st.session_state.widget_epoch += 1
         st.session_state.last_result = asdict(res)
         st.rerun()
 with d_col3:
@@ -311,7 +390,9 @@ with d_col3:
             as_of=st.session_state.as_of,
             actor_role=actor_role,
             actor_name=actor_name,
+            user_reason=user_reason,
         )
+        st.session_state.widget_epoch += 1
         st.session_state.last_result = asdict(res)
         st.rerun()
 
@@ -323,7 +404,7 @@ if model.state == "PROPOSED":
         exp_input = st.date_input("Expiry date", value=None, key=f"exp_{model.model_id}")
         pause_auth_input = st.selectbox(
             "Pause authority (explicit)",
-            options=[""] + roles,
+            options=[""] + list(PAUSE_AUTHORITIES),
             index=0,
             key=f"pause_auth_{model.model_id}",
         )
@@ -334,6 +415,10 @@ if model.state == "PROPOSED":
         )
         ev_ref_input = st.text_input("Evidence ref / link", value="", key=f"ev_ref_{model.model_id}")
         ev_complete = st.checkbox("Evidence package complete", value=False, key=f"ev_ok_{model.model_id}")
+        approve_evidence_date = st.date_input("Evidence date", value=st.session_state.as_of, key=f"approve_ev_date_{model.model_id}")
+        approve_evidence_owner = st.text_input("Evidence owner", value="", key=f"approve_ev_owner_{model.model_id}")
+        approve_evidence_expiry = st.date_input("Evidence expiry", value=st.session_state.as_of + timedelta(days=90), key=f"approve_ev_expiry_{model.model_id}")
+        st.caption("Approval also requires every gate met with fresh valid evidence.")
         if st.button("Approve model", disabled=ledger.quarantined):
             st.session_state.reset_banner = None
             res = approve_proposal(
@@ -347,7 +432,15 @@ if model.state == "PROPOSED":
                 evidence_ref=ev_ref_input,
                 actor_name=actor_name,
                 required_scope=scope_input.strip() or None,
+                user_reason=user_reason,
+                evidence_date=approve_evidence_date,
+                evidence_owner=approve_evidence_owner,
+                evidence_expiry=approve_evidence_expiry,
+                executive_impact=executive_impact,
+                executive_name=executive_name,
+                executive_direction=executive_direction,
             )
+            st.session_state.widget_epoch += 1
             st.session_state.last_result = asdict(res)
             st.rerun()
 
@@ -367,7 +460,7 @@ verification = ledger.verify_chain()
 ledger_rows = [
     {
         "Index": e.index,
-        "Date": e.timestamp,
+        "Timestamp": e.timestamp,
         "Status": "ALLOWED" if e.allowed else "REFUSED",
         "Model": e.model_name,
         "Actor & delegation": e.delegation_label,
@@ -375,9 +468,17 @@ ledger_rows = [
         "Trigger": e.trigger,
         "Transition": f"{e.previous_state} -> {e.new_state}",
         "Reason": e.reason,
-        "Evidence hash": e.evidence_hash[:12] + "...",
-        "Previous hash": e.previous_ledger_hash[:12] + "...",
-        "Entry hash": e.entry_hash[:12] + "...",
+        "User reason": e.user_reason,
+        "Authority basis": e.authority_basis,
+        "Evidence ref": e.evidence_ref,
+        "Evidence expiry": e.evidence_expiry,
+        "Versions": ", ".join(f"{k} {v}" for k, v in e.versions.items()),
+        "Version change": str(e.version_change),
+        "Executive escalation": str(e.executive_escalation),
+        "Training warning": e.training_warning,
+        "Evidence hash": e.evidence_hash,
+        "Previous hash": e.previous_ledger_hash,
+        "Entry hash": e.entry_hash,
     }
     for e in ledger.entries
 ]

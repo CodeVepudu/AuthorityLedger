@@ -2,27 +2,39 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date, timedelta
+import re
+from typing import Any
 
-from engine.fixtures import Delegation, ModelRecord, STRICTNESS_RANK
+from engine.fixtures import STATES, Delegation, ModelRecord, STRICTNESS_RANK
 from engine.ledger import HashChainLedger
 
+__all__ = [
+    "STATES", "ROLE_RANKS", "PAUSE_AUTHORITIES", "DEFAULT_ACTOR_NAMES",
+    "TransitionResult", "validate_evidence_ref", "validate_evidence_package",
+    "enforce_expiry", "expire_delegation", "save_resumption_gates",
+    "approve_proposal", "supersede_delegation", "apply_event",
+]
+
 ROLE_RANKS = {
-    "Model Risk Committee": 4,
+    "Model Risk Committee": 5,
+    "Business Owner": 4,
     "Payments Risk Lead": 3,
     "Vendor Risk Lead": 3,
     "Model Risk Owner": 2,
     "ML Engineer": 1,
-    "Product Manager": 1,
 }
-
+PAUSE_AUTHORITIES = (
+    "Business Owner", "Payments Risk Lead", "Vendor Risk Lead", "Model Risk Owner",
+)
 DEFAULT_ACTOR_NAMES = {
     "Model Risk Committee": "Committee Chair",
+    "Business Owner": "Business Owner",
     "Payments Risk Lead": "Elena Vance",
     "Vendor Risk Lead": "Priya Nair",
     "Model Risk Owner": "Marcus Chen",
     "ML Engineer": "Samir Patel",
-    "Product Manager": "Jordan Lee",
 }
+EVIDENCE_REF_RE = re.compile(r"^EV-[A-Z0-9]+(?:-[A-Z0-9]+)*-\d{3,}$")
 
 
 @dataclass
@@ -34,27 +46,191 @@ class TransitionResult:
     missing_fields: list[str] | None = None
 
 
-def _check_quarantine(model: ModelRecord, ledger: HashChainLedger) -> TransitionResult | None:
+def validate_evidence_ref(evidence_ref: str) -> tuple[bool, str]:
+    ref = (evidence_ref or "").strip()
+    if len(ref) < 10 or not EVIDENCE_REF_RE.fullmatch(ref):
+        return False, "Evidence ref must look like EV-2026-001."
+    return True, "Evidence ref format valid."
+
+
+def validate_evidence_package(
+    model: ModelRecord,
+    as_of: date,
+    evidence_ref: str,
+    evidence_date: date | None,
+    evidence_owner: str,
+    evidence_expiry: date | None,
+) -> list[str]:
+    missing: list[str] = []
+    ok, _ = validate_evidence_ref(evidence_ref)
+    if not ok:
+        missing.append("evidence_ref format EV-2026-001")
+    if evidence_ref.strip() in model.invalidated_evidence_refs:
+        missing.append("fresh evidence ref not previously invalidated")
+    if evidence_date is None or evidence_date > as_of:
+        missing.append("evidence_date on or before simulated date")
+    if not (evidence_owner or "").strip():
+        missing.append("evidence_owner")
+    if evidence_expiry is None or evidence_expiry <= as_of:
+        missing.append("evidence_expiry in future")
+    return missing
+
+
+def _timestamp(as_of: date) -> str:
+    return f"{as_of.isoformat()}T00:00:00+00:00"
+
+
+def _actor(actor_role: str, actor_name: str | None) -> str:
+    return (actor_name or DEFAULT_ACTOR_NAMES.get(actor_role, actor_role)).strip()
+
+
+def _authority_basis(model: ModelRecord, actor_role: str, trigger: str) -> str:
+    if trigger == "pause_authority":
+        basis = f"Simulated {actor_role}; named pause authority is {model.pause_authority}; business owner is {model.business_owner_name or 'not named'}."
+    elif trigger in {"resume_sign_off", "revalidate_watch", "save_gates", "approve_proposal"}:
+        basis = f"Simulated {actor_role}; resume authority is {model.resume_authority}."
+    elif trigger in {"expire_delegation", "supersede_delegation"}:
+        basis = f"Simulated {actor_role}; delegation administration in demo."
+    else:
+        basis = f"Simulated {actor_role}; sample signal or demo action."
+    return basis + " No login. Identity is not verified."
+
+
+def _log(
+    model: ModelRecord,
+    ledger: HashChainLedger,
+    as_of: date,
+    *,
+    actor_role: str,
+    actor_name: str,
+    trigger: str,
+    previous_state: str,
+    new_state: str,
+    reason: str,
+    allowed: bool,
+    user_reason: str = "",
+    payload: dict[str, Any] | None = None,
+    evidence_ref: str | None = None,
+    evidence_date: date | None = None,
+    evidence_owner: str | None = None,
+    evidence_expiry: date | None = None,
+    version_change: dict[str, Any] | None = None,
+    training_warning: str = "",
+) -> None:
+    d = model.delegation
+    ledger.append(
+        timestamp=_timestamp(as_of), model_id=model.model_id, model_name=model.name,
+        actor_name=actor_name, actor_role=actor_role,
+        delegation_id=d.delegation_id if d else None,
+        delegation_version=d.version if d else None,
+        trigger=trigger, previous_state=previous_state, new_state=new_state,
+        evidence_payload=payload or {"trigger": trigger},
+        reason=reason, allowed=allowed,
+        authority_basis=_authority_basis(model, actor_role, trigger),
+        user_reason=user_reason.strip(),
+        evidence_ref=model.evidence_ref if evidence_ref is None else evidence_ref.strip(),
+        evidence_date=(evidence_date or model.evidence_date).isoformat() if (evidence_date or model.evidence_date) else None,
+        evidence_owner=model.evidence_owner if evidence_owner is None else evidence_owner.strip(),
+        evidence_expiry=(evidence_expiry or model.evidence_expiry).isoformat() if (evidence_expiry or model.evidence_expiry) else None,
+        versions=dict(model.versions), version_change=version_change or dict(model.last_change),
+        executive_escalation={
+            "impact": model.executive_impact,
+            "executive": model.executive_name,
+            "direction": model.executive_direction,
+        },
+        training_warning=training_warning,
+    )
+
+
+def _quarantine(model: ModelRecord, ledger: HashChainLedger) -> TransitionResult | None:
     verification = ledger.verify_chain()
     if ledger.quarantined or not verification["intact"]:
-        reason = ledger.quarantine_reason or "Hash chain integrity failed; transitions locked."
-        return TransitionResult(
-            allowed=False,
-            previous_state=model.state,
-            new_state=model.state,
-            reason=reason,
-        )
+        return TransitionResult(False, model.state, model.state,
+                                ledger.quarantine_reason or "Hash chain integrity failed; transitions locked.")
     return None
+
+
+def _reason_missing(user_reason: str) -> bool:
+    return len((user_reason or "").strip()) < 10
+
+
+def _refuse(model, ledger, as_of, actor_role, actor_name, trigger, prev, reason, user_reason="", missing=None):
+    _log(model, ledger, as_of, actor_role=actor_role, actor_name=actor_name, trigger=trigger,
+         previous_state=prev, new_state=model.state, reason=reason, allowed=False,
+         user_reason=user_reason, payload={"trigger": trigger, "missing": missing or []})
+    return TransitionResult(False, prev, model.state, reason, missing)
 
 
 def _can_resume(model: ModelRecord, actor_role: str) -> bool:
     return actor_role in {model.resume_authority, "Model Risk Committee"}
 
 
-def _resume_authority_label(model: ModelRecord) -> str:
-    if model.resume_authority == "Model Risk Committee":
-        return "Model Risk Committee"
-    return f"{model.resume_authority} or Model Risk Committee"
+def _open_gates(model: ModelRecord) -> list[str]:
+    return [c.label for c in model.resumption_conditions
+            if not c.met or not validate_evidence_ref(c.evidence_ref)[0]
+            or c.evidence_ref.strip() in model.invalidated_evidence_refs]
+
+
+def _invalidate_evidence_and_gates(model: ModelRecord) -> None:
+    refs = [model.evidence_ref] + [c.evidence_ref for c in model.resumption_conditions]
+    for ref in refs:
+        if ref and ref not in model.invalidated_evidence_refs:
+            model.invalidated_evidence_refs.append(ref)
+    model.evidence_valid = False
+    model.evidence_refreshed = False
+    for cond in model.resumption_conditions:
+        cond.met = False
+        cond.started_on = None
+
+
+def _bump_version(value: str) -> str:
+    match = re.fullmatch(r"v(\d+)\.(\d+)", value or "")
+    if match:
+        return f"v{match.group(1)}.{int(match.group(2)) + 1}"
+    match = re.fullmatch(r"v(\d{4})\.(\d{1,2})", value or "")
+    if match:
+        year, month = int(match.group(1)), int(match.group(2)) + 1
+        if month > 12:
+            year, month = year + 1, 1
+        return f"v{year}.{month:02d}"
+    return f"{value}-changed" if value else "v1.1"
+
+
+def _record_change(model: ModelRecord, trigger: str, as_of: date, actor_name: str) -> dict[str, Any]:
+    key = {
+        "vendor_change_notice": "vendor",
+        "material_change": "model",
+        "drift_signal": "data",
+        "out_of_scope_use": "prompt_tool",
+        "incident": "threshold",
+    }.get(trigger, "model")
+    old = model.versions.get(key, "v1.0")
+    new = _bump_version(old)
+    model.versions[key] = new
+    model.last_change = {
+        "trigger": trigger, "version_field": key, "old_version": old,
+        "new_version": new, "date": as_of.isoformat(), "reported_by": actor_name,
+        "approved_versions": dict(model.approved_versions),
+        "current_versions": dict(model.versions),
+    }
+    return dict(model.last_change)
+
+
+def _set_executive(model, impact, executive, direction) -> list[str]:
+    if impact:
+        model.executive_impact = impact
+    if executive is not None:
+        model.executive_name = executive.strip()
+    if direction is not None:
+        model.executive_direction = direction.strip()
+    if model.executive_impact.strip().lower() in {"substantial", "high", "critical"}:
+        missing = []
+        if not model.executive_name:
+            missing.append("executive_name for substantial impact")
+        if len(model.executive_direction) < 10:
+            missing.append("executive_direction for substantial impact")
+        return missing
+    return []
 
 
 def enforce_expiry(model: ModelRecord, ledger: HashChainLedger, as_of: date) -> bool:
@@ -63,583 +239,392 @@ def enforce_expiry(model: ModelRecord, ledger: HashChainLedger, as_of: date) -> 
     if model.expiry_date is not None and as_of >= model.expiry_date and model.state != "EXPIRED":
         prev = model.state
         model.state = "EXPIRED"
-        model.evidence_valid = False
-        d = model.delegation
-        ledger.append(
-            timestamp=as_of.isoformat(),
-            model_id=model.model_id,
-            model_name=model.name,
-            actor_name="Clock Kernel",
-            actor_role="System",
-            delegation_id=d.delegation_id if d else None,
-            delegation_version=d.version if d else None,
-            trigger="clock_expiry",
-            previous_state=prev,
-            new_state="EXPIRED",
-            evidence_payload={"expiry_date": model.expiry_date.isoformat(), "as_of": as_of.isoformat()},
-            reason=f"Approval expired automatically on {model.expiry_date.isoformat()}.",
-            allowed=True,
-        )
+        _invalidate_evidence_and_gates(model)
+        _log(model, ledger, as_of, actor_role="System", actor_name="Clock Kernel",
+             trigger="clock_expiry", previous_state=prev, new_state="EXPIRED",
+             reason=f"Approval expired automatically on {model.expiry_date.isoformat()}.",
+             allowed=True, payload={"expiry_date": model.expiry_date.isoformat(), "as_of": as_of.isoformat()})
         return True
     return False
 
 
-def expire_delegation(
-    model: ModelRecord,
-    ledger: HashChainLedger,
-    as_of: date,
-    actor_role: str,
-    actor_name: str | None = None,
-) -> TransitionResult:
-    q = _check_quarantine(model, ledger)
+def _delegation_terminal_refusal(model, ledger, as_of, actor_role, actor_name, trigger, user_reason):
+    d = model.delegation
+    if d and d.status in {"SUPERSEDED", "EXPIRED"}:
+        return _refuse(model, ledger, as_of, actor_role, actor_name, trigger, model.state,
+                       f"Delegation {d.delegation_id} v{d.version} is {d.status}; terminal delegation cannot transition.",
+                       user_reason)
+    return None
+
+
+def expire_delegation(model, ledger, as_of, actor_role, actor_name=None, user_reason=""):
+    q = _quarantine(model, ledger)
     if q:
         return q
-
+    actor = _actor(actor_role, actor_name)
+    if _reason_missing(user_reason):
+        return _refuse(model, ledger, as_of, actor_role, actor, "expire_delegation", model.state,
+                       "Reason of at least 10 characters is required.", user_reason, ["user_reason"])
+    if not model.delegation:
+        return _refuse(model, ledger, as_of, actor_role, actor, "expire_delegation", model.state,
+                       "No delegation to expire.", user_reason)
+    terminal = _delegation_terminal_refusal(model, ledger, as_of, actor_role, actor, "expire_delegation", user_reason)
+    if terminal:
+        return terminal
+    prev = model.state
     d = model.delegation
-    if not d:
-        return TransitionResult(False, model.state, model.state, "No delegation to expire.")
-
-    resolved_actor = (actor_name or DEFAULT_ACTOR_NAMES.get(actor_role, actor_role)).strip()
     d.expiry_date = as_of - timedelta(days=1)
     d.status = "EXPIRED"
-    reason = f"Delegation {d.delegation_id} v{d.version} marked EXPIRED as of {as_of.isoformat()}."
-
-    ledger.append(
-        timestamp=as_of.isoformat(),
-        model_id=model.model_id,
-        model_name=model.name,
-        actor_name=resolved_actor,
-        actor_role=actor_role,
-        delegation_id=d.delegation_id,
-        delegation_version=d.version,
-        trigger="expire_delegation",
-        previous_state=model.state,
-        new_state=model.state,
-        evidence_payload={
-            "delegation_id": d.delegation_id,
-            "version": d.version,
-            "expiry_date": d.expiry_date.isoformat(),
-        },
-        reason=reason,
-        allowed=True,
-    )
-    return TransitionResult(True, model.state, model.state, reason)
+    _invalidate_evidence_and_gates(model)
+    if model.state == "APPROVED":
+        model.state = "WATCH"
+        model.open_watch_reason = f"Delegation {d.delegation_id} v{d.version} expired; evidence and gates invalidated."
+    reason = f"Delegation {d.delegation_id} v{d.version} marked EXPIRED. Evidence and gates invalidated."
+    _log(model, ledger, as_of, actor_role=actor_role, actor_name=actor, trigger="expire_delegation",
+         previous_state=prev, new_state=model.state, reason=reason, allowed=True, user_reason=user_reason,
+         payload={"delegation_id": d.delegation_id, "version": d.version})
+    return TransitionResult(True, prev, model.state, reason)
 
 
 def save_resumption_gates(
-    model: ModelRecord,
-    ledger: HashChainLedger,
-    as_of: date,
-    actor_role: str,
-    actor_name: str | None = None,
-    gate_updates: list[tuple[bool, str]] | None = None,
-    evidence_refreshed: bool = False,
-) -> TransitionResult:
-    q = _check_quarantine(model, ledger)
+    model, ledger, as_of, actor_role, actor_name=None, gate_updates=None,
+    evidence_refreshed=False, user_reason="", evidence_ref="", evidence_date=None,
+    evidence_owner="", evidence_expiry=None,
+):
+    q = _quarantine(model, ledger)
     if q:
         return q
-
-    resolved_actor = (actor_name or DEFAULT_ACTOR_NAMES.get(actor_role, actor_role)).strip()
-    d = model.delegation
-
+    actor = _actor(actor_role, actor_name)
+    prev = model.state
+    if _reason_missing(user_reason):
+        return _refuse(model, ledger, as_of, actor_role, actor, "save_gates", prev,
+                       "Reason of at least 10 characters is required.", user_reason, ["user_reason"])
     if not _can_resume(model, actor_role):
-        auth_label = _resume_authority_label(model)
-        reason = f"Role '{actor_role}' cannot save resumption gates; requires {auth_label}."
-        ledger.append(
-            timestamp=as_of.isoformat(),
-            model_id=model.model_id,
-            model_name=model.name,
-            actor_name=resolved_actor,
-            actor_role=actor_role,
-            delegation_id=d.delegation_id if d else None,
-            delegation_version=d.version if d else None,
-            trigger="save_gates",
-            previous_state=model.state,
-            new_state=model.state,
-            evidence_payload={"refreshed": evidence_refreshed},
-            reason=reason,
-            allowed=False,
-        )
-        return TransitionResult(False, model.state, model.state, reason)
+        return _refuse(model, ledger, as_of, actor_role, actor, "save_gates", prev,
+                       f"Role '{actor_role}' cannot save resumption gates; requires {model.resume_authority}.",
+                       user_reason)
 
-    if gate_updates:
-        for cond, (wants_met, ev_ref) in zip(model.resumption_conditions, gate_updates):
-            clean_ref = ev_ref.strip()
-            if wants_met and not clean_ref:
-                reason = f"Gate '{cond.label}' requires an evidence reference before marking met."
-                ledger.append(
-                    timestamp=as_of.isoformat(),
-                    model_id=model.model_id,
-                    model_name=model.name,
-                    actor_name=resolved_actor,
-                    actor_role=actor_role,
-                    delegation_id=d.delegation_id if d else None,
-                    delegation_version=d.version if d else None,
-                    trigger="save_gates",
-                    previous_state=model.state,
-                    new_state=model.state,
-                    evidence_payload={"gate": cond.label, "missing": "evidence_ref"},
-                    reason=reason,
-                    allowed=False,
-                )
-                return TransitionResult(False, model.state, model.state, reason, ["evidence_ref"])
-
-            if wants_met and cond.time_gate_days > 0:
+    updates = list(gate_updates or [])
+    # Validate everything before mutating gate state. Time gate start is the
+    # only intentional mutation on a refused save, and it leaves gate OPEN.
+    for cond, (wants_met, ev_ref) in zip(model.resumption_conditions, updates):
+        ref = ev_ref.strip()
+        if wants_met:
+            ok, msg = validate_evidence_ref(ref)
+            if not ok or ref in model.invalidated_evidence_refs:
+                return _refuse(model, ledger, as_of, actor_role, actor, "save_gates", prev,
+                               f"Gate '{cond.label}' needs fresh valid evidence. {msg}", user_reason,
+                               ["gate_evidence_ref"])
+            if cond.time_gate_days > 0:
                 if cond.started_on is None:
                     cond.started_on = as_of
-                    cond.evidence_ref = clean_ref
+                    cond.evidence_ref = ref
                     cond.met = False
-                    reason = (
-                        f"Time-based gate '{cond.label}' started on {as_of.isoformat()}; "
-                        f"requires {cond.time_gate_days} simulated days before it can be met."
-                    )
-                    ledger.append(
-                        timestamp=as_of.isoformat(),
-                        model_id=model.model_id,
-                        model_name=model.name,
-                        actor_name=resolved_actor,
-                        actor_role=actor_role,
-                        delegation_id=d.delegation_id if d else None,
-                        delegation_version=d.version if d else None,
-                        trigger="save_gates",
-                        previous_state=model.state,
-                        new_state=model.state,
-                        evidence_payload={"gate": cond.label, "started_on": as_of.isoformat()},
-                        reason=reason,
-                        allowed=False,
-                    )
-                    return TransitionResult(False, model.state, model.state, reason)
-
+                    return _refuse(model, ledger, as_of, actor_role, actor, "save_gates", prev,
+                                   f"Time gate '{cond.label}' started on {as_of.isoformat()}; requires {cond.time_gate_days} simulated days.",
+                                   user_reason)
                 elapsed = (as_of - cond.started_on).days
                 if elapsed < cond.time_gate_days:
-                    cond.evidence_ref = clean_ref
-                    cond.met = False
-                    reason = (
-                        f"Time-based gate '{cond.label}' only has {elapsed}/{cond.time_gate_days} "
-                        "simulated days elapsed; cannot be satisfied on the same day or early."
-                    )
-                    ledger.append(
-                        timestamp=as_of.isoformat(),
-                        model_id=model.model_id,
-                        model_name=model.name,
-                        actor_name=resolved_actor,
-                        actor_role=actor_role,
-                        delegation_id=d.delegation_id if d else None,
-                        delegation_version=d.version if d else None,
-                        trigger="save_gates",
-                        previous_state=model.state,
-                        new_state=model.state,
-                        evidence_payload={"gate": cond.label, "elapsed_days": elapsed},
-                        reason=reason,
-                        allowed=False,
-                    )
-                    return TransitionResult(False, model.state, model.state, reason)
-
-            cond.met = wants_met
-            cond.evidence_ref = clean_ref
-
-    model.evidence_refreshed = evidence_refreshed
+                    return _refuse(model, ledger, as_of, actor_role, actor, "save_gates", prev,
+                                   f"Time gate '{cond.label}' has {elapsed}/{cond.time_gate_days} simulated days elapsed.",
+                                   user_reason)
     if evidence_refreshed:
-        model.evidence_valid = True
+        missing = validate_evidence_package(model, as_of, evidence_ref, evidence_date, evidence_owner, evidence_expiry)
+        if missing:
+            return _refuse(model, ledger, as_of, actor_role, actor, "save_gates", prev,
+                           "Evidence cannot be marked refreshed; missing or invalid: " + ", ".join(missing) + ".",
+                           user_reason, missing)
 
-    reason = f"Resumption gates saved by {resolved_actor} ({actor_role})."
-    ledger.append(
-        timestamp=as_of.isoformat(),
-        model_id=model.model_id,
-        model_name=model.name,
-        actor_name=resolved_actor,
-        actor_role=actor_role,
-        delegation_id=d.delegation_id if d else None,
-        delegation_version=d.version if d else None,
-        trigger="save_gates",
-        previous_state=model.state,
-        new_state=model.state,
-        evidence_payload={"evidence_refreshed": evidence_refreshed},
-        reason=reason,
-        allowed=True,
-    )
-    return TransitionResult(True, model.state, model.state, reason)
+    for cond, (wants_met, ev_ref) in zip(model.resumption_conditions, updates):
+        cond.met = bool(wants_met)
+        cond.evidence_ref = ev_ref.strip()
+        if not wants_met and cond.time_gate_days > 0:
+            cond.started_on = None
+    if evidence_refreshed:
+        model.evidence_ref = evidence_ref.strip()
+        model.evidence_date = evidence_date
+        model.evidence_owner = evidence_owner.strip()
+        model.evidence_expiry = evidence_expiry
+        model.evidence_valid = True
+        model.evidence_refreshed = True
+    else:
+        model.evidence_refreshed = False
+        # Unchecking refreshed withdraws the claim that current evidence is fresh.
+        if evidence_ref or model.evidence_ref:
+            model.evidence_valid = False
+    if model.state == "APPROVED" and (_open_gates(model) or not model.evidence_valid):
+        model.state = "WATCH"
+        model.open_watch_reason = "Gate opened or evidence withdrawn; full approval no longer stands."
+    reason = f"Resumption gates saved by {actor} ({actor_role}). Open gates: {', '.join(_open_gates(model)) or 'none'}."
+    _log(model, ledger, as_of, actor_role=actor_role, actor_name=actor, trigger="save_gates",
+         previous_state=prev, new_state=model.state, reason=reason, allowed=True, user_reason=user_reason,
+         payload={"open_gates": _open_gates(model), "evidence_refreshed": evidence_refreshed})
+    return TransitionResult(True, prev, model.state, reason)
 
 
 def approve_proposal(
-    model: ModelRecord,
-    ledger: HashChainLedger,
-    as_of: date,
-    actor_role: str,
-    expiry_date: date | None,
-    pause_authority: str | None,
-    evidence_complete: bool,
-    evidence_ref: str = "",
-    actor_name: str | None = None,
-    delegation: Delegation | None = None,
-    required_scope: str | None = None,
-) -> TransitionResult:
-    q = _check_quarantine(model, ledger)
+    model, ledger, as_of, actor_role, expiry_date, pause_authority, evidence_complete,
+    evidence_ref="", actor_name=None, delegation=None, required_scope=None, user_reason="",
+    evidence_date=None, evidence_owner="", evidence_expiry=None,
+    executive_impact="", executive_name=None, executive_direction=None,
+):
+    q = _quarantine(model, ledger)
     if q:
         return q
-
-    resolved_actor = (actor_name or DEFAULT_ACTOR_NAMES.get(actor_role, actor_role)).strip()
-    active_delegation = delegation or model.delegation
-    missing: list[str] = []
-
-    if expiry_date is None or expiry_date <= as_of:
-        missing.append("expiry_date (must be strictly in the future)")
-    if not pause_authority:
-        missing.append("pause_authority")
-    if not evidence_complete or not evidence_ref.strip():
-        missing.append("evidence_package_and_ref")
-
-    d_valid, d_reason = (
-        active_delegation.validate(as_of, required_scope=required_scope)
-        if active_delegation
-        else (False, "No delegation attached.")
-    )
-    if not d_valid:
-        missing.append(f"delegation ({d_reason})")
-
-    if missing:
-        reason = "Approval refused; missing or invalid fields: " + ", ".join(missing) + "."
-        ledger.append(
-            timestamp=as_of.isoformat(),
-            model_id=model.model_id,
-            model_name=model.name,
-            actor_name=resolved_actor,
-            actor_role=actor_role,
-            delegation_id=active_delegation.delegation_id if active_delegation else None,
-            delegation_version=active_delegation.version if active_delegation else None,
-            trigger="approve_proposal",
-            previous_state=model.state,
-            new_state=model.state,
-            evidence_payload={"missing": missing, "expiry_date": str(expiry_date)},
-            reason=reason,
-            allowed=False,
-        )
-        return TransitionResult(False, model.state, model.state, reason, missing)
-
+    actor = _actor(actor_role, actor_name)
     prev = model.state
+    active = delegation or model.delegation
+    missing: list[str] = []
+    if prev != "PROPOSED":
+        missing.append("model state PROPOSED")
+    if actor_role != "Model Risk Committee":
+        missing.append("actor role Model Risk Committee")
+    if _reason_missing(user_reason):
+        missing.append("user_reason at least 10 characters")
+    if expiry_date is None or expiry_date <= as_of:
+        missing.append("expiry_date in future")
+    if pause_authority not in PAUSE_AUTHORITIES:
+        missing.append("pause_authority from allowed list " + ", ".join(PAUSE_AUTHORITIES))
+    if not evidence_complete:
+        missing.append("evidence_package_complete")
+    missing.extend(validate_evidence_package(model, as_of, evidence_ref, evidence_date, evidence_owner, evidence_expiry))
+    open_gates = _open_gates(model)
+    if open_gates:
+        missing.append("all resumption gates met; open: " + ", ".join(open_gates))
+    d_ok, d_msg = active.validate(as_of, required_scope) if active else (False, "No delegation attached.")
+    if not d_ok:
+        missing.append(f"delegation ({d_msg})")
+    # Check executive fields without mutating on refusal.
+    impact = executive_impact or model.executive_impact
+    exec_name = model.executive_name if executive_name is None else executive_name.strip()
+    exec_dir = model.executive_direction if executive_direction is None else executive_direction.strip()
+    if impact.strip().lower() in {"substantial", "high", "critical"}:
+        if not exec_name:
+            missing.append("executive_name for substantial impact")
+        if len(exec_dir) < 10:
+            missing.append("executive_direction for substantial impact")
+    if missing:
+        return _refuse(model, ledger, as_of, actor_role, actor, "approve_proposal", prev,
+                       "Approval refused; missing or invalid: " + ", ".join(missing) + ".",
+                       user_reason, missing)
     model.state = "APPROVED"
     model.expiry_date = expiry_date
     model.pause_authority = pause_authority
-    model.delegation = active_delegation
+    model.delegation = active
     model.evidence_valid = True
     model.evidence_refreshed = True
     model.evidence_ref = evidence_ref.strip()
+    model.evidence_date = evidence_date
+    model.evidence_owner = evidence_owner.strip()
+    model.evidence_expiry = evidence_expiry
+    model.approved_versions = dict(model.versions)
     model.open_watch_reason = ""
-
-    reason = (
-        f"Approved by {resolved_actor} under delegation "
-        f"{active_delegation.delegation_id} v{active_delegation.version}."
-    )
-    ledger.append(
-        timestamp=as_of.isoformat(),
-        model_id=model.model_id,
-        model_name=model.name,
-        actor_name=resolved_actor,
-        actor_role=actor_role,
-        delegation_id=active_delegation.delegation_id,
-        delegation_version=active_delegation.version,
-        trigger="approve_proposal",
-        previous_state=prev,
-        new_state="APPROVED",
-        evidence_payload={"expiry_date": expiry_date.isoformat(), "evidence_ref": model.evidence_ref},
-        reason=reason,
-        allowed=True,
-    )
+    model.executive_impact, model.executive_name, model.executive_direction = impact, exec_name, exec_dir
+    warning = model.training_warning(as_of)
+    reason = f"Approved by {actor} under delegation {active.delegation_id} v{active.version}."
+    if warning:
+        reason += " Warning: " + warning
+    _log(model, ledger, as_of, actor_role=actor_role, actor_name=actor, trigger="approve_proposal",
+         previous_state=prev, new_state="APPROVED", reason=reason, allowed=True, user_reason=user_reason,
+         payload={"expiry_date": expiry_date.isoformat(), "approved_versions": model.approved_versions},
+         training_warning=warning)
     return TransitionResult(True, prev, "APPROVED", reason)
 
 
-def supersede_delegation(
-    model: ModelRecord,
-    ledger: HashChainLedger,
-    as_of: date,
-    actor_role: str,
-    actor_name: str | None = None,
-    new_version: int | None = None,
-) -> TransitionResult:
-    q = _check_quarantine(model, ledger)
+def supersede_delegation(model, ledger, as_of, actor_role, actor_name=None, new_version=None, user_reason=""):
+    q = _quarantine(model, ledger)
     if q:
         return q
-
-    resolved_actor = (actor_name or DEFAULT_ACTOR_NAMES.get(actor_role, actor_role)).strip()
+    actor = _actor(actor_role, actor_name)
+    if _reason_missing(user_reason):
+        return _refuse(model, ledger, as_of, actor_role, actor, "supersede_delegation", model.state,
+                       "Reason of at least 10 characters is required.", user_reason, ["user_reason"])
+    if not model.delegation:
+        return _refuse(model, ledger, as_of, actor_role, actor, "supersede_delegation", model.state,
+                       "No delegation to supersede.", user_reason)
+    terminal = _delegation_terminal_refusal(model, ledger, as_of, actor_role, actor, "supersede_delegation", user_reason)
+    if terminal:
+        return terminal
+    prev = model.state
     d = model.delegation
-    if not d:
-        return TransitionResult(False, model.state, model.state, "No delegation to supersede.")
-
     old_id, old_ver = d.delegation_id, d.version
     d.status = "SUPERSEDED"
-    prev = model.state
-    model.evidence_valid = False
-    model.evidence_refreshed = False
-
-    if prev == "APPROVED":
-        model.state = "WATCH"
-        model.open_watch_reason = f"Delegation {old_id} v{old_ver} superseded; evidence invalidated."
-        reason = (
-            f"Delegation {old_id} v{old_ver} superseded; live APPROVED model dropped to WATCH "
-            "and evidence invalidated."
-        )
-    else:
-        reason = f"Delegation {old_id} v{old_ver} marked SUPERSEDED; evidence invalidated."
-
     if new_version is not None:
         d.version = new_version
-
-    ledger.append(
-        timestamp=as_of.isoformat(),
-        model_id=model.model_id,
-        model_name=model.name,
-        actor_name=resolved_actor,
-        actor_role=actor_role,
-        delegation_id=old_id,
-        delegation_version=old_ver,
-        trigger="supersede_delegation",
-        previous_state=prev,
-        new_state=model.state,
-        evidence_payload={"superseded_delegation": f"{old_id} v{old_ver}"},
-        reason=reason,
-        allowed=True,
-    )
+    _invalidate_evidence_and_gates(model)
+    if prev == "APPROVED":
+        model.state = "WATCH"
+        model.open_watch_reason = f"Delegation {old_id} v{old_ver} superseded; evidence and gates invalidated."
+    reason = f"Delegation {old_id} v{old_ver} superseded. Evidence and gates invalidated."
+    _log(model, ledger, as_of, actor_role=actor_role, actor_name=actor, trigger="supersede_delegation",
+         previous_state=prev, new_state=model.state, reason=reason, allowed=True, user_reason=user_reason,
+         payload={"superseded_delegation": f"{old_id} v{old_ver}"})
     return TransitionResult(True, prev, model.state, reason)
 
 
 def apply_event(
-    model: ModelRecord,
-    ledger: HashChainLedger,
-    as_of: date,
-    trigger: str,
-    actor_role: str,
-    resume_target: str = "RESTRICTED",
-    actor_name: str | None = None,
-    evidence_ref: str = "",
-) -> TransitionResult:
-    q = _check_quarantine(model, ledger)
+    model, ledger, as_of, trigger, actor_role, resume_target="RESTRICTED", actor_name=None,
+    evidence_ref="", user_reason="", evidence_date=None, evidence_owner="", evidence_expiry=None,
+    executive_impact="", executive_name=None, executive_direction=None, note="",
+):
+    # note kept for old API compatibility; it can serve as the user reason.
+    user_reason = user_reason or note
+    q = _quarantine(model, ledger)
     if q:
         return q
-
     enforce_expiry(model, ledger, as_of)
-    resolved_actor = (actor_name or DEFAULT_ACTOR_NAMES.get(actor_role, actor_role)).strip()
+    actor = _actor(actor_role, actor_name)
     prev = model.state
-    d = model.delegation
 
-    def refuse(reason: str, trigger_name: str = trigger) -> TransitionResult:
-        ledger.append(
-            timestamp=as_of.isoformat(),
-            model_id=model.model_id,
-            model_name=model.name,
-            actor_name=resolved_actor,
-            actor_role=actor_role,
-            delegation_id=d.delegation_id if d else None,
-            delegation_version=d.version if d else None,
-            trigger=trigger_name,
-            previous_state=prev,
-            new_state=model.state,
-            evidence_payload={"trigger": trigger, "resume_target": resume_target},
-            reason=reason,
-            allowed=False,
-        )
-        return TransitionResult(False, prev, model.state, reason)
+    def refuse(reason, trigger_name=None, missing=None):
+        return _refuse(model, ledger, as_of, actor_role, actor, trigger_name or trigger,
+                       prev, reason, user_reason, missing)
 
-    if trigger in {"drift_signal", "vendor_change_notice", "material_change"}:
-        model.evidence_valid = False
-        model.evidence_refreshed = False
-        model.open_watch_reason = f"Triggered by {trigger}."
-        if prev == "APPROVED":
-            target = "WATCH"
+    if _reason_missing(user_reason):
+        return refuse("Reason of at least 10 characters is required.", missing=["user_reason"])
+
+    if trigger in {"drift_signal", "vendor_change_notice", "material_change", "out_of_scope_use", "incident"}:
+        if prev in {"EXPIRED", "RETIRED"}:
+            return refuse(f"Cannot apply {trigger} to {prev} model.")
+        change = _record_change(model, trigger, as_of, actor)
+        _invalidate_evidence_and_gates(model)
+        if trigger == "incident":
+            target = "SUSPENDED"
+            model.open_watch_reason = "Incident triggered suspension. Evidence and gates invalidated."
+            reason = "Incident moved model to SUSPENDED. Evidence and gates invalidated."
+        elif trigger == "out_of_scope_use":
+            target = "RESTRICTED" if STRICTNESS_RANK[prev] < STRICTNESS_RANK["RESTRICTED"] else prev
+            model.open_watch_reason = "Out of scope use detected. Evidence and gates invalidated."
+            reason = f"Out of scope use detected. State is {target}. Evidence and gates invalidated."
         else:
-            target = prev if STRICTNESS_RANK[prev] >= STRICTNESS_RANK["WATCH"] else "WATCH"
+            target = "WATCH" if STRICTNESS_RANK[prev] < STRICTNESS_RANK["WATCH"] else prev
+            if prev == "PROPOSED":
+                target = "PROPOSED"
+            model.open_watch_reason = f"{trigger} reported. Evidence and gates invalidated."
+            reason = f"{trigger} applied. State is {target}. Evidence and gates invalidated."
         model.state = target
-        reason = f"{trigger} applied; evidence invalidated and state set to {target}."
-        ledger.append(
-            timestamp=as_of.isoformat(),
-            model_id=model.model_id,
-            model_name=model.name,
-            actor_name=resolved_actor,
-            actor_role=actor_role,
-            delegation_id=d.delegation_id if d else None,
-            delegation_version=d.version if d else None,
-            trigger=trigger,
-            previous_state=prev,
-            new_state=target,
-            evidence_payload={"trigger": trigger, "evidence_valid": False},
-            reason=reason,
-            allowed=True,
-        )
+        reason += f" {change['version_field']} version {change['old_version']} to {change['new_version']}."
+        _log(model, ledger, as_of, actor_role=actor_role, actor_name=actor, trigger=trigger,
+             previous_state=prev, new_state=target, reason=reason, allowed=True,
+             user_reason=user_reason, payload={"trigger": trigger, "version_change": change},
+             version_change=change)
         return TransitionResult(True, prev, target, reason)
-
-    if trigger == "out_of_scope_use":
-        model.evidence_valid = False
-        model.open_watch_reason = "Out-of-scope production use detected despite green metrics."
-        target = "RESTRICTED" if STRICTNESS_RANK[prev] < STRICTNESS_RANK["RESTRICTED"] else prev
-        model.state = target
-        reason = "Out-of-scope use detected; moved to RESTRICTED regardless of metrics."
-        ledger.append(
-            timestamp=as_of.isoformat(),
-            model_id=model.model_id,
-            model_name=model.name,
-            actor_name=resolved_actor,
-            actor_role=actor_role,
-            delegation_id=d.delegation_id if d else None,
-            delegation_version=d.version if d else None,
-            trigger="out_of_scope_use",
-            previous_state=prev,
-            new_state=target,
-            evidence_payload={"scope_violation": True, "metrics": "green"},
-            reason=reason,
-            allowed=True,
-        )
-        return TransitionResult(True, prev, target, reason)
-
-    if trigger == "incident":
-        model.evidence_valid = False
-        model.open_watch_reason = "Incident triggered suspension."
-        model.state = "SUSPENDED"
-        reason = "Incident moved model to SUSPENDED."
-        ledger.append(
-            timestamp=as_of.isoformat(),
-            model_id=model.model_id,
-            model_name=model.name,
-            actor_name=resolved_actor,
-            actor_role=actor_role,
-            delegation_id=d.delegation_id if d else None,
-            delegation_version=d.version if d else None,
-            trigger="incident",
-            previous_state=prev,
-            new_state="SUSPENDED",
-            evidence_payload={"trigger": "incident"},
-            reason=reason,
-            allowed=True,
-        )
-        return TransitionResult(True, prev, "SUSPENDED", reason)
 
     if trigger == "pause_authority":
-        if actor_role != model.pause_authority:
-            return refuse(
-                f"Only named pause authority '{model.pause_authority}' can suspend; "
-                f"'{actor_role}' refused."
-            )
+        if actor_role not in {model.pause_authority, "Business Owner"}:
+            return refuse(f"Only named pause authority '{model.pause_authority}' or Business Owner can suspend; '{actor_role}' refused.")
         if prev not in {"APPROVED", "RESTRICTED", "WATCH"}:
             return refuse(f"Cannot suspend model from state {prev}.")
+        impact = executive_impact or model.executive_impact
+        exec_name = model.executive_name if executive_name is None else executive_name.strip()
+        exec_dir = model.executive_direction if executive_direction is None else executive_direction.strip()
+        if impact.strip().lower() in {"substantial", "high", "critical"} and (not exec_name or len(exec_dir) < 10):
+            return refuse("Substantial impact suspend requires executive name and direction recorded.",
+                          missing=["executive_escalation"])
+        model.executive_impact, model.executive_name, model.executive_direction = impact, exec_name, exec_dir
         model.state = "SUSPENDED"
-        model.open_watch_reason = f"Suspended by pause authority {resolved_actor}."
-        reason = f"Suspended in one action by pause authority '{model.pause_authority}'."
-        ledger.append(
-            timestamp=as_of.isoformat(),
-            model_id=model.model_id,
-            model_name=model.name,
-            actor_name=resolved_actor,
-            actor_role=actor_role,
-            delegation_id=d.delegation_id if d else None,
-            delegation_version=d.version if d else None,
-            trigger="pause_authority",
-            previous_state=prev,
-            new_state="SUSPENDED",
-            evidence_payload={"pause_authority": model.pause_authority},
-            reason=reason,
-            allowed=True,
-        )
+        model.open_watch_reason = f"Suspended by {actor} ({actor_role})."
+        reason = f"Suspended by {actor_role}. Business owner: {model.business_owner_name or 'not named'}."
+        if impact.strip().lower() in {"substantial", "high", "critical"}:
+            reason += f" Executive escalation recorded for {exec_name}."
+        _log(model, ledger, as_of, actor_role=actor_role, actor_name=actor, trigger=trigger,
+             previous_state=prev, new_state="SUSPENDED", reason=reason, allowed=True,
+             user_reason=user_reason, payload={"pause_authority": model.pause_authority})
         return TransitionResult(True, prev, "SUSPENDED", reason)
 
     if trigger == "urgency_override":
-        return refuse(
-            "Urgency trigger cannot override SUSPENDED or governance holds.",
-            trigger_name="urgency_override_refused",
-        )
+        return refuse("Urgency does not bypass authority, evidence, or gates.",
+                      trigger_name="urgency_override_refused")
 
     if trigger == "revalidate_watch":
         if not _can_resume(model, actor_role):
-            auth_label = _resume_authority_label(model)
-            return refuse(f"WATCH revalidation requires {auth_label}; '{actor_role}' refused.")
+            return refuse(f"WATCH revalidation requires {model.resume_authority}; '{actor_role}' refused.")
         if prev != "WATCH":
             return refuse(f"Revalidation only applies to WATCH models (current: {prev}).")
-        if not evidence_ref.strip():
-            return refuse("WATCH revalidation requires an evidence reference.")
+        missing = validate_evidence_package(model, as_of, evidence_ref, evidence_date, evidence_owner, evidence_expiry)
+        open_gates = _open_gates(model)
+        if open_gates:
+            missing.append("all gates met; open: " + ", ".join(open_gates))
+        d = model.delegation
         d_ok, d_msg = d.validate(as_of) if d else (False, "No delegation.")
         if not d_ok:
-            return refuse(f"WATCH revalidation refused: {d_msg}")
+            missing.append(f"delegation ({d_msg})")
+        if missing:
+            return refuse("WATCH revalidation refused; missing or invalid: " + ", ".join(missing) + ".",
+                          missing=missing)
         model.state = "APPROVED"
         model.evidence_valid = True
         model.evidence_refreshed = True
         model.evidence_ref = evidence_ref.strip()
+        model.evidence_date = evidence_date
+        model.evidence_owner = evidence_owner.strip()
+        model.evidence_expiry = evidence_expiry
+        model.approved_versions = dict(model.versions)
         model.open_watch_reason = ""
-        reason = f"WATCH revalidated to APPROVED with evidence '{evidence_ref.strip()}'."
-        ledger.append(
-            timestamp=as_of.isoformat(),
-            model_id=model.model_id,
-            model_name=model.name,
-            actor_name=resolved_actor,
-            actor_role=actor_role,
-            delegation_id=d.delegation_id if d else None,
-            delegation_version=d.version if d else None,
-            trigger="revalidate_watch",
-            previous_state=prev,
-            new_state="APPROVED",
-            evidence_payload={"evidence_ref": model.evidence_ref},
-            reason=reason,
-            allowed=True,
-        )
+        warning = model.training_warning(as_of)
+        reason = f"WATCH revalidated to APPROVED with fresh evidence '{model.evidence_ref}'."
+        if warning:
+            reason += " Warning: " + warning
+        _log(model, ledger, as_of, actor_role=actor_role, actor_name=actor, trigger=trigger,
+             previous_state=prev, new_state="APPROVED", reason=reason, allowed=True,
+             user_reason=user_reason, payload={"approved_versions": model.approved_versions},
+             training_warning=warning)
         return TransitionResult(True, prev, "APPROVED", reason)
 
     if trigger == "resume_sign_off":
         if not _can_resume(model, actor_role):
-            auth_label = _resume_authority_label(model)
-            return refuse(f"Resume requires {auth_label}; '{actor_role}' refused.")
+            return refuse(f"Resume requires {model.resume_authority}; '{actor_role}' refused.")
+        d = model.delegation
         d_ok, d_msg = d.validate(as_of) if d else (False, "No delegation.")
         if not d_ok:
             return refuse(f"Resume refused: {d_msg}")
-
         if prev == "SUSPENDED":
             if resume_target == "APPROVED":
-                return refuse(
-                    "Direct SUSPENDED -> APPROVED is forbidden; must resume to RESTRICTED first."
-                )
+                open_gates = _open_gates(model)
+                detail = f" Open gates: {', '.join(open_gates)}." if open_gates else ""
+                return refuse("Direct SUSPENDED to APPROVED is forbidden; resume to RESTRICTED first, then revalidate." + detail)
+            if resume_target != "RESTRICTED":
+                return refuse(f"Unknown resume target '{resume_target}'.")
             model.state = "RESTRICTED"
-            model.open_watch_reason = "Resumed to RESTRICTED; awaiting re-verified gates."
-            reason = "Resumed from SUSPENDED to RESTRICTED."
-            ledger.append(
-                timestamp=as_of.isoformat(),
-                model_id=model.model_id,
-                model_name=model.name,
-                actor_name=resolved_actor,
-                actor_role=actor_role,
-                delegation_id=d.delegation_id if d else None,
-                delegation_version=d.version if d else None,
-                trigger="resume_sign_off",
-                previous_state=prev,
-                new_state="RESTRICTED",
-                evidence_payload={"resume_target": "RESTRICTED"},
-                reason=reason,
-                allowed=True,
-            )
+            open_gates = _open_gates(model)
+            partial = bool(open_gates or not model.evidence_valid)
+            model.open_watch_reason = (
+                "Partial resume to RESTRICTED. Open gates: " + (", ".join(open_gates) or "none")
+                + ("; evidence invalid." if not model.evidence_valid else ".")
+            ) if partial else "Resumed to RESTRICTED."
+            reason = model.open_watch_reason
+            _log(model, ledger, as_of, actor_role=actor_role, actor_name=actor, trigger=trigger,
+                 previous_state=prev, new_state="RESTRICTED", reason=reason, allowed=True,
+                 user_reason=user_reason,
+                 payload={"resume_target": "RESTRICTED", "partial_resume": partial, "open_gates": open_gates})
             return TransitionResult(True, prev, "RESTRICTED", reason)
-
         if prev == "RESTRICTED":
-            gates_ok = all(c.met and bool(c.evidence_ref.strip()) for c in model.resumption_conditions)
-            if not gates_ok or not model.evidence_refreshed:
-                return refuse(
-                    "RESTRICTED -> APPROVED refused; all resumption gates with evidence refs and "
-                    "refreshed evidence are required."
-                )
+            if resume_target != "APPROVED":
+                return refuse("RESTRICTED model can only resume to APPROVED after gates and evidence pass.")
+            missing = []
+            open_gates = _open_gates(model)
+            if open_gates:
+                missing.append("all gates met; open: " + ", ".join(open_gates))
+            if not model.evidence_valid or not model.evidence_refreshed:
+                missing.append("fresh valid evidence")
+            missing.extend(validate_evidence_package(
+                model, as_of, model.evidence_ref, model.evidence_date,
+                model.evidence_owner, model.evidence_expiry))
+            if missing:
+                return refuse("RESTRICTED to APPROVED refused; missing or invalid: " + ", ".join(missing) + ".",
+                              missing=missing)
             model.state = "APPROVED"
-            model.evidence_valid = True
+            model.approved_versions = dict(model.versions)
             model.open_watch_reason = ""
-            reason = "Promoted from RESTRICTED to APPROVED after gates verified."
-            ledger.append(
-                timestamp=as_of.isoformat(),
-                model_id=model.model_id,
-                model_name=model.name,
-                actor_name=resolved_actor,
-                actor_role=actor_role,
-                delegation_id=d.delegation_id if d else None,
-                delegation_version=d.version if d else None,
-                trigger="resume_sign_off",
-                previous_state=prev,
-                new_state="APPROVED",
-                evidence_payload={"evidence_ref": model.evidence_ref},
-                reason=reason,
-                allowed=True,
-            )
+            warning = model.training_warning(as_of)
+            reason = "Promoted from RESTRICTED to APPROVED after gates and fresh evidence verified."
+            if warning:
+                reason += " Warning: " + warning
+            _log(model, ledger, as_of, actor_role=actor_role, actor_name=actor, trigger=trigger,
+                 previous_state=prev, new_state="APPROVED", reason=reason, allowed=True,
+                 user_reason=user_reason, payload={"approved_versions": model.approved_versions},
+                 training_warning=warning)
             return TransitionResult(True, prev, "APPROVED", reason)
-
         return refuse(f"Cannot resume from state {prev}.")
 
     return refuse(f"Unknown trigger '{trigger}'.")

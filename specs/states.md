@@ -1,7 +1,6 @@
 # Approval Lifecycle Authority: States and Precedence
 
-Demo prototype. Sample data only, made up to show the governance concept.
-No real model, customer, or production data. Not a production tool.
+Demo only. Sample data. Role is simulated. No login. Identity is not verified. Hash chain detects edits. It does not prove identity or authority. Not a production tool.
 
 ## The 7 States
 
