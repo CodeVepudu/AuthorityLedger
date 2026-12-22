@@ -86,7 +86,7 @@ class ModelRecord:
     def training_warning(self, as_of: date) -> str:
         if self.next_training_due and self.next_training_due < as_of:
             return (
-                f"Training refresh overdue for {self.training_role or 'assigned role'}: "
+                f"Warning only, does not block approval. Training refresh overdue for {self.training_role or 'assigned role'}: "
                 f"last {self.last_training_date}, trigger {self.training_refresh_trigger}, "
                 f"due {self.next_training_due.isoformat()}."
             )

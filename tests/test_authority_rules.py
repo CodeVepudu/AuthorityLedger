@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import timedelta
 import json
 import unittest
+from pathlib import Path
 
 from engine.fixtures import BASE_DATE, build_demo_state
 from engine.machine import (
@@ -194,3 +195,75 @@ class AuthorityRulesTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LiveTestBugTests(unittest.TestCase):
+    def test_timestamps_distinct_and_monotonic(self):
+        models, ledger = build_demo_state(BASE_DATE)
+        stamps = [e.timestamp for e in ledger.entries]
+        self.assertEqual(len(stamps), len(set(stamps)))
+        self.assertEqual(stamps, sorted(stamps))
+        apply_event(models["payments_fraud"], ledger, BASE_DATE, "urgency_override",
+                    "Model Risk Committee", user_reason=REASON)
+        self.assertGreater(ledger.entries[-1].timestamp, stamps[-1])
+
+    def test_actor_grammar(self):
+        models, ledger = build_demo_state(BASE_DATE)
+        payments = models["payments_fraud"]
+        apply_event(payments, ledger, BASE_DATE, "pause_authority", "ML Engineer", user_reason=REASON)
+        self.assertIn("attempted suspend for by", ledger.entries[-1].delegation_label)
+        self.assertNotIn("attempted to", ledger.entries[-1].delegation_label)
+        save_resumption_gates(payments, ledger, BASE_DATE, "ML Engineer",
+                              gate_updates=[(True, "EV-PAY-PSI-001"), (True, "EV-PAY-DRIFT-001")],
+                              evidence_refreshed=False, user_reason=REASON)
+        self.assertIn("attempted gate save for by", ledger.entries[-1].delegation_label)
+        from engine.machine import supersede_delegation, expire_delegation
+        supersede_delegation(payments, ledger, BASE_DATE, "Model Risk Committee", user_reason=REASON)
+        self.assertIn("superseded delegation for by", ledger.entries[-1].delegation_label)
+        expire_delegation(payments, ledger, BASE_DATE, "Model Risk Committee", user_reason=REASON)
+        self.assertIn("attempted delegation expiry for by", ledger.entries[-1].delegation_label)
+        self.assertNotIn("for by by", ledger.entries[-1].delegation_label)
+
+    def test_refused_substantial_records_submitted_executive_impact(self):
+        models, ledger = build_demo_state(BASE_DATE)
+        payments = models["payments_fraud"]
+        res = apply_event(payments, ledger, BASE_DATE, "pause_authority", "Business Owner",
+                          user_reason=REASON, executive_impact="Substantial")
+        self.assertFalse(res.allowed)
+        self.assertEqual(ledger.entries[-1].executive_escalation["impact"], "Substantial")
+
+    def test_gate_save_unchecked_preserves_existing_evidence(self):
+        models, ledger = build_demo_state(BASE_DATE)
+        payments = models["payments_fraud"]
+        res = save_resumption_gates(
+            payments, ledger, BASE_DATE, "Model Risk Committee",
+            gate_updates=[(True, "EV-PAY-PSI-001"), (True, "EV-PAY-DRIFT-001")],
+            evidence_refreshed=False, user_reason=REASON,
+        )
+        self.assertTrue(res.allowed)
+        self.assertTrue(payments.evidence_valid)
+        self.assertEqual(payments.state, "APPROVED")
+
+    def test_gate_save_refreshed_existing_package_blank_fields(self):
+        models, ledger = build_demo_state(BASE_DATE)
+        payments = models["payments_fraud"]
+        res = save_resumption_gates(
+            payments, ledger, BASE_DATE, "Model Risk Committee",
+            gate_updates=[(True, "EV-PAY-PSI-001"), (True, "EV-PAY-DRIFT-001")],
+            evidence_refreshed=True, user_reason=REASON,
+        )
+        self.assertTrue(res.allowed)
+
+    def test_training_warning_labelled_warning_only(self):
+        models, _ = build_demo_state(BASE_DATE)
+        warning = models["collections_triage"].training_warning(BASE_DATE)
+        self.assertIn("Warning only, does not block approval", warning)
+
+    def test_streamlit_selector_stable_label_and_keys(self):
+        source = Path("streamlit_app.py").read_text(encoding="utf-8")
+        self.assertIn('format_func=lambda mid: live_models[mid].name', source)
+        self.assertNotIn('live_models[mid].name} ({live_models[mid].state})', source)
+        self.assertIn('key="selected_model_id"', source)
+        self.assertIn('key=f"exec_impact_{model.model_id}"', source)
+        self.assertNotIn('exec_impact_{model.model_id}_{st.session_state', source)
+        self.assertIn('ledger_key = f"ledger_grid_', source)
