@@ -473,3 +473,134 @@ class PR2RetestBugTests(unittest.TestCase):
         self.assertIn('st.session_state[f"approve_ev_owner_{model_id}"] = ""', source)
         self.assertIn('evidence_refresh_cleared_{model.model_id}"] = True', source)
         self.assertIn('not st.session_state.get(f"evidence_refresh_cleared_{model.model_id}", False)', source)
+
+
+class PR3ConditionalPassBugTests(unittest.TestCase):
+    def test_reused_gate_ref_rejected_after_gate_opened_again(self):
+        models, ledger = build_demo_state(BASE_DATE)
+        payments = models["payments_fraud"]
+        # Keeping already met gates with their current refs is allowed.
+        kept = save_resumption_gates(
+            payments, ledger, BASE_DATE, "Model Risk Committee",
+            gate_updates=[(True, "EV-PAY-PSI-001"), (True, "EV-PAY-DRIFT-001")],
+            evidence_refreshed=False, user_reason=REASON,
+        )
+        self.assertTrue(kept.allowed, kept.reason)
+        # Open PSI, then try to close it again with the same ref.
+        opened = save_resumption_gates(
+            payments, ledger, BASE_DATE, "Model Risk Committee",
+            gate_updates=[(False, "EV-PAY-PSI-001"), (True, "EV-PAY-DRIFT-001")],
+            evidence_refreshed=False, user_reason=REASON,
+        )
+        self.assertTrue(opened.allowed, opened.reason)
+        self.assertFalse(payments.resumption_conditions[0].met)
+        reused = save_resumption_gates(
+            payments, ledger, BASE_DATE, "Model Risk Committee",
+            gate_updates=[(True, "EV-PAY-PSI-001"), (True, "EV-PAY-DRIFT-001")],
+            evidence_refreshed=False, user_reason=REASON,
+        )
+        self.assertFalse(reused.allowed)
+        self.assertIn("previously used", reused.reason)
+        self.assertFalse(payments.resumption_conditions[0].met)
+        fresh = save_resumption_gates(
+            payments, ledger, BASE_DATE, "Model Risk Committee",
+            gate_updates=[(True, "EV-PAY-PSI-002"), (True, "EV-PAY-DRIFT-001")],
+            evidence_refreshed=False, user_reason=REASON,
+        )
+        self.assertTrue(fresh.allowed, fresh.reason)
+        self.assertTrue(payments.resumption_conditions[0].met)
+
+    def test_duplicate_gate_refs_and_package_ref_rejected(self):
+        models, ledger = build_demo_state(BASE_DATE)
+        collections = models["collections_triage"]
+        duplicate = save_resumption_gates(
+            collections, ledger, BASE_DATE, "Model Risk Committee",
+            gate_updates=[(True, "EV-COL-GATE-201"), (True, "EV-COL-GATE-201")],
+            evidence_refreshed=False, user_reason=REASON,
+        )
+        self.assertFalse(duplicate.allowed)
+        self.assertIn("duplicates another gate", duplicate.reason)
+        package_dup = save_resumption_gates(
+            collections, ledger, BASE_DATE, "Model Risk Committee",
+            gate_updates=[(True, "EV-COL-GATE-202"), (True, "EV-COL-GATE-203")],
+            evidence_refreshed=True, user_reason=REASON,
+            evidence_ref="EV-COL-GATE-202", evidence_date=BASE_DATE,
+            evidence_owner="Evidence Owner", evidence_expiry=BASE_DATE + timedelta(days=90),
+        )
+        self.assertFalse(package_dup.allowed)
+        self.assertIn("duplicates the fresh evidence package", package_dup.reason)
+        # A gate ref used on an allowed save cannot move to another gate.
+        opened = save_resumption_gates(
+            collections, ledger, BASE_DATE, "Model Risk Committee",
+            gate_updates=[(False, "EV-COL-GATE-204"), (False, "")],
+            evidence_refreshed=False, user_reason=REASON,
+        )
+        self.assertTrue(opened.allowed, opened.reason)
+        moved = save_resumption_gates(
+            collections, ledger, BASE_DATE, "Model Risk Committee",
+            gate_updates=[(False, ""), (True, "EV-COL-GATE-204")],
+            evidence_refreshed=False, user_reason=REASON,
+        )
+        self.assertFalse(moved.allowed)
+        self.assertIn("previously used", moved.reason)
+
+    def test_drift_window_completes_after_clock_without_restart(self):
+        models, ledger = build_demo_state(BASE_DATE)
+        collections = models["collections_triage"]
+        updates = [(True, "EV-COL-GATE-301"), (True, "EV-COL-GATE-302")]
+        started = save_resumption_gates(
+            collections, ledger, BASE_DATE, "Model Risk Committee",
+            gate_updates=updates, evidence_refreshed=True, user_reason=REASON,
+            **fresh_evidence("EV-COL-FRESH-301"),
+        )
+        self.assertFalse(started.allowed)  # window starts, gate stays open
+        drift = collections.resumption_conditions[1]
+        self.assertEqual(drift.started_on, BASE_DATE)
+        self.assertFalse(drift.met)
+        # Same inputs after 7 simulated days complete the window. No
+        # second window start and no refilling with new refs.
+        later = BASE_DATE + timedelta(days=7)
+        ev = fresh_evidence("EV-COL-FRESH-301")
+        completed = save_resumption_gates(
+            collections, ledger, later, "Model Risk Committee",
+            gate_updates=updates, evidence_refreshed=True, user_reason=REASON, **ev,
+        )
+        self.assertTrue(completed.allowed, completed.reason)
+        self.assertTrue(all(c.met for c in collections.resumption_conditions))
+        self.assertEqual(drift.started_on, BASE_DATE)
+        # Opening the drift gate burns its ref. Same ref cannot close it.
+        opened = save_resumption_gates(
+            collections, ledger, later, "Model Risk Committee",
+            gate_updates=[(True, "EV-COL-GATE-301"), (False, "EV-COL-GATE-302")],
+            evidence_refreshed=False, user_reason=REASON,
+        )
+        self.assertTrue(opened.allowed, opened.reason)
+        self.assertIsNone(drift.started_on)
+        reused = save_resumption_gates(
+            collections, ledger, later, "Model Risk Committee",
+            gate_updates=updates, evidence_refreshed=False, user_reason=REASON,
+        )
+        self.assertFalse(reused.allowed)
+        self.assertIn("previously used", reused.reason)
+
+    def test_streamlit_reset_and_clock_widget_state_rules(self):
+        source = Path("streamlit_app.py").read_text(encoding="utf-8")
+        # Reset epoch is monotonic across both epochs, never repeated.
+        self.assertIn('int(st.session_state.get("gate_epoch", 0))', source)
+        self.assertIn("max(", source)
+        # Reset seeds gate checkboxes, refs, and refreshed explicitly.
+        self.assertIn('st.session_state[f"gate_met_{model_id}_{idx}_{epoch}"] = cond.met', source)
+        self.assertIn('st.session_state[f"gate_ref_{model_id}_{idx}_{epoch}"] = cond.evidence_ref', source)
+        self.assertIn('st.session_state[f"refreshed_{model_id}_{epoch}"] = False', source)
+        # Clock advance preserves unsaved inputs: no epoch bump in the
+        # advance handler except selected-model expiry invalidation.
+        advance = source.split("def _advance_clock")[1].split("c1, c2, c3")[0]
+        self.assertNotIn("widget_epoch +=", advance)
+        self.assertIn('st.session_state.get("selected_model_id") in expired', advance)
+        # Gate widgets seed only when absent, so unsaved values survive.
+        self.assertIn("def _seed(key: str, value):", source)
+        self.assertIn('key=_seed(f"gate_met_{model.model_id}_{idx}_{gate_epoch}", cond.met)', source)
+        self.assertIn('key=_seed(f"gate_ref_{model.model_id}_{idx}_{gate_epoch}", cond.evidence_ref)', source)
+        self.assertIn('key=_seed(f"reval_ref_{model.model_id}_{st.session_state.gate_epoch}", "")', source)
+        # Drift window progress is visible to the user.
+        self.assertIn("Ready to save.", source)

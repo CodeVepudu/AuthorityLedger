@@ -384,16 +384,33 @@ def save_resumption_gates(
 
     # Validate every gate before mutating gate state. Time gate start is
     # the only intentional mutation on a refused save, and it leaves the
-    # gate OPEN. A gate may keep its own current ref while a time gate is
-    # running or already met, but no other used or invalidated ref is fresh.
+    # gate OPEN. A gate may keep its own current ref only while it is
+    # already met, or while its own time window is running. Once a gate
+    # has been opened again, its old ref is used evidence and cannot be
+    # resubmitted to close it. No other used or invalidated ref is fresh.
     seen_gate_refs: set[str] = set()
     for cond, (wants_met, ev_ref) in zip(model.resumption_conditions, updates):
         ref = ev_ref.strip()
         if wants_met:
             ok, msg = validate_evidence_ref(ref)
-            reused = ref in model.used_evidence_refs and ref != cond.evidence_ref
-            if not ok or ref in model.invalidated_evidence_refs or reused or ref in seen_gate_refs:
-                detail = msg if not ok else "Evidence ref was previously used or invalidated."
+            keeping_current = ref == cond.evidence_ref and (cond.met or cond.started_on is not None)
+            reused = ref in model.used_evidence_refs and not keeping_current
+            duplicate_package = evidence_refreshed and ref == merged_ref
+            if (
+                not ok
+                or ref in model.invalidated_evidence_refs
+                or reused
+                or ref in seen_gate_refs
+                or duplicate_package
+            ):
+                if not ok:
+                    detail = msg
+                elif duplicate_package:
+                    detail = "Gate evidence ref duplicates the fresh evidence package ref."
+                elif ref in seen_gate_refs:
+                    detail = "Gate evidence ref duplicates another gate in this save."
+                else:
+                    detail = "Evidence ref was previously used or invalidated."
                 return _refuse(model, ledger, as_of, actor_role, actor, "save_gates", prev,
                                f"Gate '{cond.label}' needs fresh valid evidence. {detail}", user_reason,
                                ["gate_evidence_ref"])
@@ -418,7 +435,10 @@ def save_resumption_gates(
     for cond, (wants_met, ev_ref) in zip(model.resumption_conditions, updates):
         cond.met = bool(wants_met)
         cond.evidence_ref = ev_ref.strip()
-        if wants_met:
+        # Any valid gate ref submitted on an allowed save is used evidence,
+        # even if the gate was left open. It cannot be resubmitted later
+        # to close a gate.
+        if validate_evidence_ref(cond.evidence_ref)[0]:
             _remember_evidence_ref(model, cond.evidence_ref)
         if not wants_met and cond.time_gate_days > 0:
             cond.started_on = None

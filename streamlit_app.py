@@ -49,7 +49,14 @@ st.set_page_config(page_title="Approval Lifecycle Authority", layout="wide")
 
 
 def init_demo(is_reset: bool = False) -> None:
-    epoch = int(st.session_state.get("widget_epoch", 0)) + (1 if is_reset else 0)
+    # Epoch must never repeat. Gate widgets are keyed by epoch, and a
+    # repeated epoch can resurrect stale frontend widget values, for
+    # example an unchecked PSI gate after reset. Gate epoch can run
+    # ahead of widget epoch, so take the max of both.
+    epoch = max(
+        int(st.session_state.get("widget_epoch", 0)),
+        int(st.session_state.get("gate_epoch", 0)),
+    ) + (1 if is_reset else 0)
     for key in list(st.session_state.keys()):
         del st.session_state[key]
     st.session_state.widget_epoch = epoch
@@ -80,6 +87,14 @@ def init_demo(is_reset: bool = False) -> None:
         st.session_state[f"gate_ev_owner_{model_id}_{epoch}"] = ""
         st.session_state[f"gate_ev_expiry_{model_id}_{epoch}"] = as_of + timedelta(days=90)
         st.session_state[f"reval_ref_{model_id}_{epoch}"] = ""
+        # Seed gate widgets explicitly with sample defaults. Relying on
+        # the widget value= default alone let a prior unchecked gate
+        # survive reset in the frontend, so an immediate save after
+        # reset could open a gate the user never touched.
+        for idx, cond in enumerate(model.resumption_conditions):
+            st.session_state[f"gate_met_{model_id}_{idx}_{epoch}"] = cond.met
+            st.session_state[f"gate_ref_{model_id}_{idx}_{epoch}"] = cond.evidence_ref
+        st.session_state[f"refreshed_{model_id}_{epoch}"] = False
         st.session_state[f"resume_target_{model_id}"] = "RESTRICTED"
         st.session_state[f"exp_{model_id}"] = None
         st.session_state[f"pause_auth_{model_id}"] = ""
@@ -103,9 +118,24 @@ def _session_is_compatible() -> bool:
     return all(hasattr(first_model, attr) for attr in REQUIRED_MODEL_ATTRS)
 
 
-def sweep_expiry() -> None:
+def sweep_expiry() -> set[str]:
+    expired: set[str] = set()
     for model in st.session_state.models.values():
-        enforce_expiry(model, st.session_state.ledger, st.session_state.as_of)
+        if enforce_expiry(model, st.session_state.ledger, st.session_state.as_of):
+            expired.add(model.model_id)
+    return expired
+
+
+def _seed(key: str, value):
+    """Seed a widget value only if absent, then return the key.
+
+    Existing keys hold unsaved user input and must survive reruns and
+    clock advances. New keys, after an epoch bump or reset, start from
+    the enforced sample or model state passed in.
+    """
+    if key not in st.session_state:
+        st.session_state[key] = value
+    return key
 
 
 def render_result_banner(res: dict | None) -> None:
@@ -143,25 +173,29 @@ if ledger.quarantined or not verification["intact"]:
         f"{ledger.quarantine_reason} All transitions are locked."
     )
 
+def _advance_clock(days: int) -> None:
+    st.session_state.last_result = None
+    st.session_state.reset_banner = None
+    st.session_state.as_of = st.session_state.as_of + timedelta(days=days)
+    expired = sweep_expiry()
+    # Do not bump epochs on clock advance. Epoch-keyed gate widgets would
+    # be recreated and unsaved checkboxes, refs, owner, and WATCH ref
+    # would be lost. That also broke the drift window flow: save starts
+    # the window, advance 7 days, save again to complete with the same
+    # inputs. Only refresh gate widgets if the selected model expired,
+    # because its gates were invalidated by the clock.
+    if st.session_state.get("selected_model_id") in expired:
+        st.session_state.gate_epoch += 1
+    st.rerun()
+
+
 c1, c2, c3 = st.columns(3)
 with c1:
     if st.button("Advance clock +7 days", width="stretch"):
-        st.session_state.last_result = None
-        st.session_state.reset_banner = None
-        st.session_state.as_of = st.session_state.as_of + timedelta(days=7)
-        sweep_expiry()
-        st.session_state.widget_epoch += 1
-        st.session_state.gate_epoch += 1
-        st.rerun()
+        _advance_clock(7)
 with c2:
     if st.button("Advance clock +20 days", width="stretch"):
-        st.session_state.last_result = None
-        st.session_state.reset_banner = None
-        st.session_state.as_of = st.session_state.as_of + timedelta(days=20)
-        sweep_expiry()
-        st.session_state.widget_epoch += 1
-        st.session_state.gate_epoch += 1
-        st.rerun()
+        _advance_clock(20)
 with c3:
     if st.button("Reset sample data", width="stretch"):
         init_demo(is_reset=True)
@@ -286,44 +320,57 @@ with exec_c3:
     executive_direction = st.text_input("Executive direction", key=f"exec_dir_{model.model_id}")
 
 st.subheader("Resumption gates")
+gate_epoch = st.session_state.gate_epoch
 gate_inputs = []
 for idx, cond in enumerate(model.resumption_conditions):
     gc1, gc2 = st.columns([2, 3])
     with gc1:
         met_val = st.checkbox(
             f"{cond.label} (enforced: {'MET' if cond.met else 'OPEN'})",
-            value=cond.met,
-            key=f"gate_met_{model.model_id}_{idx}_{st.session_state.gate_epoch}",
+            key=_seed(f"gate_met_{model.model_id}_{idx}_{gate_epoch}", cond.met),
         )
     with gc2:
         ref_val = st.text_input(
             f"Evidence ref / link ({cond.label})",
-            value=cond.evidence_ref,
-            key=f"gate_ref_{model.model_id}_{idx}_{st.session_state.gate_epoch}",
+            key=_seed(f"gate_ref_{model.model_id}_{idx}_{gate_epoch}", cond.evidence_ref),
         )
+    if cond.time_gate_days > 0 and cond.started_on is not None and not cond.met:
+        elapsed = (st.session_state.as_of - cond.started_on).days
+        if elapsed >= cond.time_gate_days:
+            st.caption(
+                f"{cond.label}: window started {cond.started_on.isoformat()}, "
+                f"{elapsed}/{cond.time_gate_days} simulated days elapsed. Ready to save."
+            )
+        else:
+            st.caption(
+                f"{cond.label}: window started {cond.started_on.isoformat()}, "
+                f"{elapsed}/{cond.time_gate_days} simulated days elapsed."
+            )
     gate_inputs.append((met_val, ref_val))
 
 refreshed = st.checkbox(
     "Evidence refreshed",
-    value=bool(
-        model.evidence_refreshed
-        and model.evidence_valid
-        and model.evidence_ref
-        and not st.session_state.get(f"evidence_refresh_cleared_{model.model_id}", False)
+    key=_seed(
+        f"refreshed_{model.model_id}_{gate_epoch}",
+        bool(
+            model.evidence_refreshed
+            and model.evidence_valid
+            and model.evidence_ref
+            and not st.session_state.get(f"evidence_refresh_cleared_{model.model_id}", False)
+        ),
     ),
-    key=f"refreshed_{model.model_id}_{st.session_state.gate_epoch}",
     help="Leave unchecked for an unrelated gate change. Existing valid evidence is preserved.",
 )
 
 ev_c1, ev_c2, ev_c3, ev_c4 = st.columns(4)
 with ev_c1:
-    gate_evidence_ref = st.text_input("Fresh evidence ref", value="", key=f"gate_ev_ref_{model.model_id}_{st.session_state.gate_epoch}", placeholder="EV-2026-001")
+    gate_evidence_ref = st.text_input("Fresh evidence ref", key=_seed(f"gate_ev_ref_{model.model_id}_{gate_epoch}", ""), placeholder="EV-2026-001")
 with ev_c2:
-    gate_evidence_date = st.date_input("Evidence date", value=st.session_state.as_of, key=f"gate_ev_date_{model.model_id}_{st.session_state.gate_epoch}")
+    gate_evidence_date = st.date_input("Evidence date", key=_seed(f"gate_ev_date_{model.model_id}_{gate_epoch}", st.session_state.as_of))
 with ev_c3:
-    gate_evidence_owner = st.text_input("Evidence owner", value="", key=f"gate_ev_owner_{model.model_id}_{st.session_state.gate_epoch}")
+    gate_evidence_owner = st.text_input("Evidence owner", key=_seed(f"gate_ev_owner_{model.model_id}_{gate_epoch}", ""))
 with ev_c4:
-    gate_evidence_expiry = st.date_input("Evidence expiry", value=st.session_state.as_of + timedelta(days=90), key=f"gate_ev_expiry_{model.model_id}_{st.session_state.gate_epoch}")
+    gate_evidence_expiry = st.date_input("Evidence expiry", key=_seed(f"gate_ev_expiry_{model.model_id}_{gate_epoch}", st.session_state.as_of + timedelta(days=90)))
 
 if st.button("Save resumption gates", disabled=ledger.quarantined):
     st.session_state.reset_banner = None
@@ -365,8 +412,7 @@ resume_target = st.radio(
 )
 reval_ref = st.text_input(
     "WATCH revalidation fresh evidence ref",
-    value="",
-    key=f"reval_ref_{model.model_id}_{st.session_state.gate_epoch}",
+    key=_seed(f"reval_ref_{model.model_id}_{st.session_state.gate_epoch}", ""),
     placeholder="EV-2026-002",
 )
 st.caption("Revalidation uses the evidence date, owner, and expiry fields above.")
@@ -404,7 +450,9 @@ for col, label, trigger in actions:
                 executive_name=executive_name,
                 executive_direction=executive_direction,
             )
-            if trigger in {"drift_signal", "material_change", "vendor_change_notice", "incident", "out_of_scope_use"}:
+            if res.allowed and trigger in {"drift_signal", "material_change", "vendor_change_notice", "incident", "out_of_scope_use"}:
+                # Gates were invalidated, so gate widgets must show the
+                # enforced open state. A refused change keeps inputs.
                 st.session_state.gate_epoch += 1
             st.session_state.last_result = asdict(res)
             st.rerun()
@@ -445,6 +493,8 @@ with d_col2:
             actor_name=actor_name,
             user_reason=user_reason,
         )
+        if res.allowed:
+            st.session_state.gate_epoch += 1
         st.session_state.last_result = asdict(res)
         st.rerun()
 with d_col3:
@@ -458,6 +508,8 @@ with d_col3:
             actor_name=actor_name,
             user_reason=user_reason,
         )
+        if res.allowed:
+            st.session_state.gate_epoch += 1
         st.session_state.last_result = asdict(res)
         st.rerun()
 
