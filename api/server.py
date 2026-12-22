@@ -84,6 +84,9 @@ class AuthorityStore:
                     "evidence_date": model.evidence_date.isoformat() if model.evidence_date else None,
                     "evidence_owner": model.evidence_owner,
                     "evidence_expiry": model.evidence_expiry.isoformat() if model.evidence_expiry else None,
+                    "evidence_invalidated_at": model.evidence_invalidated_at.isoformat() if model.evidence_invalidated_at else None,
+                    "invalidated_evidence_refs": list(model.invalidated_evidence_refs),
+                    "used_evidence_refs": list(model.used_evidence_refs),
                     "last_change": model.last_change,
                     "executive_escalation": {
                         "impact": model.executive_impact,

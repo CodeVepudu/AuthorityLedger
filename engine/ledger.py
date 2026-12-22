@@ -13,25 +13,26 @@ def canonical_hash(payload: dict[str, Any]) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
-# trigger -> (allowed phrase, refused phrase). Phrases read naturally before
-# "by <actor>", for example "suspended by Elena" and "attempted suspend by Elena".
+# Trigger phrases follow the actor name, for example
+# "Committee Chair attempted gate save" and
+# "Committee Chair saved resumption gates".
 ACTION_VERBS = {
-    "fixture_seed": ("seeded", "attempted seed for"),
-    "clock_expiry": ("expired", "attempted expiry for"),
-    "expire_delegation": ("expired delegation for", "attempted delegation expiry for"),
-    "supersede_delegation": ("superseded delegation for", "attempted delegation supersede for"),
-    "save_gates": ("saved gates for", "attempted gate save for"),
-    "approve_proposal": ("approved", "attempted approval for"),
-    "drift_signal": ("reported drift for", "attempted drift report for"),
-    "vendor_change_notice": ("reported vendor change for", "attempted vendor change report for"),
-    "material_change": ("reported material change for", "attempted material change report for"),
-    "out_of_scope_use": ("restricted", "attempted restriction for"),
-    "incident": ("suspended after incident", "attempted incident suspend for"),
-    "pause_authority": ("suspended", "attempted suspend for"),
-    "urgency_override": ("attempted urgency override for", "attempted urgency override for"),
-    "urgency_override_refused": ("attempted urgency override for", "attempted urgency override for"),
-    "revalidate_watch": ("revalidated", "attempted revalidation for"),
-    "resume_sign_off": ("resumed", "attempted resume for"),
+    "fixture_seed": ("seeded sample state", "attempted sample seed"),
+    "clock_expiry": ("expired approval", "attempted approval expiry"),
+    "expire_delegation": ("expired delegation", "attempted delegation expiry"),
+    "supersede_delegation": ("superseded delegation", "attempted to supersede delegation"),
+    "save_gates": ("saved resumption gates", "attempted gate save"),
+    "approve_proposal": ("approved proposal", "attempted proposal approval"),
+    "drift_signal": ("reported drift", "attempted drift report"),
+    "vendor_change_notice": ("reported vendor change", "attempted vendor change report"),
+    "material_change": ("reported material change", "attempted material change report"),
+    "out_of_scope_use": ("restricted model for out of scope use", "attempted out of scope restriction"),
+    "incident": ("suspended model after incident", "attempted incident suspension"),
+    "pause_authority": ("suspended model", "attempted suspension"),
+    "urgency_override": ("attempted urgency override", "attempted urgency override"),
+    "urgency_override_refused": ("attempted urgency override", "attempted urgency override"),
+    "revalidate_watch": ("revalidated model", "attempted revalidation"),
+    "resume_sign_off": ("resumed model", "attempted resume"),
 }
 
 
@@ -68,18 +69,17 @@ class LedgerEntry:
     @property
     def action_verb(self) -> str:
         allowed_verb, refused_verb = ACTION_VERBS.get(
-            self.trigger, ("acted on", "attempted action on")
+            self.trigger, ("acted on model", "attempted action on model")
         )
         return allowed_verb if self.allowed else refused_verb
 
     @property
     def delegation_label(self) -> str:
+        actor = (self.actor_name or self.actor_role or "Governance System").strip()
+        label = f"{actor} {self.action_verb}"
         if self.delegation_id and self.delegation_version is not None:
-            return (
-                f"{self.action_verb} by {self.actor_name} under delegation "
-                f"{self.delegation_id} v{self.delegation_version}"
-            )
-        return f"{self.action_verb} by {self.actor_name} ({self.actor_role})"
+            return f"{label} under delegation {self.delegation_id} v{self.delegation_version}"
+        return f"{label} ({self.actor_role})"
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)

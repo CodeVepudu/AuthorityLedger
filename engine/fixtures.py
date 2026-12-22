@@ -66,6 +66,8 @@ class ModelRecord:
     evidence_owner: str = ""
     evidence_expiry: date | None = None
     invalidated_evidence_refs: list[str] = field(default_factory=list)
+    evidence_invalidated_at: date | None = None
+    used_evidence_refs: list[str] = field(default_factory=list)
     last_change: dict[str, Any] = field(default_factory=dict)
     executive_impact: str = "Not assessed"
     executive_name: str = ""
@@ -133,7 +135,8 @@ def build_demo_state(as_of: date = BASE_DATE) -> tuple[dict[str, ModelRecord], H
             open_watch_reason="Population shift detected on recent batch", evidence_valid=False,
             evidence_ref="EV-CRD-2026-001", evidence_date=as_of - timedelta(days=45),
             evidence_owner="Marcus Chen", evidence_expiry=as_of - timedelta(days=1),
-            invalidated_evidence_refs=["EV-CRD-2026-001"], delegation=delegations["credit"],
+            invalidated_evidence_refs=["EV-CRD-2026-001"], evidence_invalidated_at=as_of,
+            delegation=delegations["credit"],
             versions=_versions("v2.0", "v2026.11", "v1.0", "v1.0", "v1.1"),
             training_role="Model Risk Owner", last_training_date=as_of - timedelta(days=400),
             training_refresh_trigger="role change", next_training_due=as_of - timedelta(days=35),
@@ -150,7 +153,8 @@ def build_demo_state(as_of: date = BASE_DATE) -> tuple[dict[str, ModelRecord], H
             open_watch_reason="Limited to invoice OCR pending vendor addendum", evidence_valid=False,
             evidence_ref="EV-VND-2026-001", evidence_date=as_of - timedelta(days=20),
             evidence_owner="Priya Nair", evidence_expiry=as_of + timedelta(days=20),
-            invalidated_evidence_refs=["EV-VND-2026-001"], delegation=delegations["vendor"],
+            invalidated_evidence_refs=["EV-VND-2026-001"], evidence_invalidated_at=as_of,
+            delegation=delegations["vendor"],
             versions=_versions("v1.6", "v2026.12", "v2.0", "v4.2", "v1.0"),
             training_role="Vendor Risk Lead", last_training_date=as_of - timedelta(days=180),
             training_refresh_trigger="tool change", next_training_due=as_of + timedelta(days=185),
@@ -175,6 +179,9 @@ def build_demo_state(as_of: date = BASE_DATE) -> tuple[dict[str, ModelRecord], H
         ),
     }
     for model in models.values():
+        for ref in [model.evidence_ref] + [c.evidence_ref for c in model.resumption_conditions]:
+            if ref and ref not in model.used_evidence_refs:
+                model.used_evidence_refs.append(ref)
         if model.state == "APPROVED":
             model.approved_versions = dict(model.versions)
         d = model.delegation
