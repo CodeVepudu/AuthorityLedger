@@ -41,6 +41,8 @@ REQUIRED_MODEL_ATTRS = (
     "business_owner_name",
     "delegation",
     "resumption_conditions",
+    "evidence_invalidated_at",
+    "used_evidence_refs",
 )
 
 st.set_page_config(page_title="Approval Lifecycle Authority", layout="wide")
@@ -65,6 +67,28 @@ def init_demo(is_reset: bool = False) -> None:
     st.session_state.reset_banner = "Demo reset: sample state, acting role, and acting person restored." if is_reset else None
     st.session_state.actor_role = "Model Risk Committee"
     st.session_state.actor_name = "Committee Chair"
+    # Explicit action-input defaults. Reset must not leave a prior reason,
+    # executive entry, evidence entry, or approval entry in a widget.
+    st.session_state.user_reason = ""
+    for model_id, model in models.items():
+        st.session_state[f"evidence_refresh_cleared_{model_id}"] = False
+        st.session_state[f"exec_impact_{model_id}"] = model.executive_impact or "Not assessed"
+        st.session_state[f"exec_name_{model_id}"] = model.executive_name
+        st.session_state[f"exec_dir_{model_id}"] = model.executive_direction
+        st.session_state[f"gate_ev_ref_{model_id}_{epoch}"] = ""
+        st.session_state[f"gate_ev_date_{model_id}_{epoch}"] = as_of
+        st.session_state[f"gate_ev_owner_{model_id}_{epoch}"] = ""
+        st.session_state[f"gate_ev_expiry_{model_id}_{epoch}"] = as_of + timedelta(days=90)
+        st.session_state[f"reval_ref_{model_id}_{epoch}"] = ""
+        st.session_state[f"resume_target_{model_id}"] = "RESTRICTED"
+        st.session_state[f"exp_{model_id}"] = None
+        st.session_state[f"pause_auth_{model_id}"] = ""
+        st.session_state[f"scope_{model_id}"] = ""
+        st.session_state[f"ev_ref_{model_id}"] = ""
+        st.session_state[f"ev_ok_{model_id}"] = False
+        st.session_state[f"approve_ev_date_{model_id}"] = as_of
+        st.session_state[f"approve_ev_owner_{model_id}"] = ""
+        st.session_state[f"approve_ev_expiry_{model_id}"] = as_of + timedelta(days=90)
 
 
 def _session_is_compatible() -> bool:
@@ -230,6 +254,12 @@ if model.last_change:
 st.caption(
     f"Evidence: {model.evidence_ref or 'none'} | Date: {model.evidence_date or 'none'} | "
     f"Owner: {model.evidence_owner or 'none'} | Expiry: {model.evidence_expiry or 'none'}"
+    + (
+        f" | Latest invalidation: {model.evidence_invalidated_at.isoformat()}. "
+        "Fresh evidence must be dated on or after that date."
+        if getattr(model, "evidence_invalidated_at", None)
+        else ""
+    )
 )
 training_warning = model.training_warning(st.session_state.as_of)
 st.caption(
@@ -275,7 +305,12 @@ for idx, cond in enumerate(model.resumption_conditions):
 
 refreshed = st.checkbox(
     "Evidence refreshed",
-    value=bool(model.evidence_refreshed and model.evidence_valid and model.evidence_ref),
+    value=bool(
+        model.evidence_refreshed
+        and model.evidence_valid
+        and model.evidence_ref
+        and not st.session_state.get(f"evidence_refresh_cleared_{model.model_id}", False)
+    ),
     key=f"refreshed_{model.model_id}_{st.session_state.gate_epoch}",
     help="Leave unchecked for an unrelated gate change. Existing valid evidence is preserved.",
 )
@@ -307,6 +342,10 @@ if st.button("Save resumption gates", disabled=ledger.quarantined):
         evidence_expiry=gate_evidence_expiry,
     )
     if res.allowed:
+        # New gate epoch gives blank fresh-evidence fields. Mark refresh
+        # cleared so the checkbox also resets unchecked instead of showing
+        # checked beside blank ref and owner fields.
+        st.session_state[f"evidence_refresh_cleared_{model.model_id}"] = True
         st.session_state.gate_epoch += 1
     # On refusal keep gate_epoch unchanged so entered gate and evidence
     # inputs are preserved for correction.
@@ -390,6 +429,9 @@ with d_col1:
             executive_name=executive_name,
             executive_direction=executive_direction,
         )
+        if res.allowed:
+            st.session_state[f"evidence_refresh_cleared_{model.model_id}"] = True
+            st.session_state.gate_epoch += 1
         st.session_state.last_result = asdict(res)
         st.rerun()
 with d_col2:
@@ -463,6 +505,9 @@ if model.state == "PROPOSED":
                 executive_name=executive_name,
                 executive_direction=executive_direction,
             )
+            if res.allowed:
+                st.session_state[f"evidence_refresh_cleared_{model.model_id}"] = True
+                st.session_state.gate_epoch += 1
             st.session_state.last_result = asdict(res)
             st.rerun()
 

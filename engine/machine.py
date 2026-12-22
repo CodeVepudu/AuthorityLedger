@@ -62,13 +62,33 @@ def validate_evidence_package(
     evidence_expiry: date | None,
 ) -> list[str]:
     missing: list[str] = []
-    ok, _ = validate_evidence_ref(evidence_ref)
+    ref = (evidence_ref or "").strip()
+    ok, _ = validate_evidence_ref(ref)
     if not ok:
         missing.append("evidence_ref format EV-2026-001")
-    if evidence_ref.strip() in model.invalidated_evidence_refs:
+    # Preserving the current valid package on an unrelated gate save is not
+    # reuse. Any other previously used or invalidated ref is not fresh.
+    current_valid_package = (
+        ref == model.evidence_ref
+        and evidence_date == model.evidence_date
+        and model.evidence_valid
+        and ref not in model.invalidated_evidence_refs
+    )
+    if ref in model.invalidated_evidence_refs:
         missing.append("fresh evidence ref not previously invalidated")
+    elif ref in model.used_evidence_refs and not current_valid_package:
+        missing.append("fresh evidence ref not previously used")
     if evidence_date is None or evidence_date > as_of:
         missing.append("evidence_date on or before simulated date")
+    if (
+        model.evidence_invalidated_at is not None
+        and evidence_date is not None
+        and evidence_date < model.evidence_invalidated_at
+    ):
+        missing.append(
+            "evidence_date on or after latest invalidation "
+            + model.evidence_invalidated_at.isoformat()
+        )
     if not (evidence_owner or "").strip():
         missing.append("evidence_owner")
     if evidence_expiry is None or evidence_expiry <= as_of:
@@ -171,11 +191,20 @@ def _open_gates(model: ModelRecord) -> list[str]:
             or c.evidence_ref.strip() in model.invalidated_evidence_refs]
 
 
-def _invalidate_evidence_and_gates(model: ModelRecord) -> None:
+def _remember_evidence_ref(model: ModelRecord, evidence_ref: str) -> None:
+    ref = (evidence_ref or "").strip()
+    if ref and ref not in model.used_evidence_refs:
+        model.used_evidence_refs.append(ref)
+
+
+def _invalidate_evidence_and_gates(model: ModelRecord, as_of: date) -> None:
     refs = [model.evidence_ref] + [c.evidence_ref for c in model.resumption_conditions]
     for ref in refs:
         if ref and ref not in model.invalidated_evidence_refs:
             model.invalidated_evidence_refs.append(ref)
+        _remember_evidence_ref(model, ref)
+    if model.evidence_invalidated_at is None or as_of > model.evidence_invalidated_at:
+        model.evidence_invalidated_at = as_of
     model.evidence_valid = False
     model.evidence_refreshed = False
     for cond in model.resumption_conditions:
@@ -254,7 +283,7 @@ def enforce_expiry(model: ModelRecord, ledger: HashChainLedger, as_of: date) -> 
     if model.expiry_date is not None and as_of >= model.expiry_date and model.state != "EXPIRED":
         prev = model.state
         model.state = "EXPIRED"
-        _invalidate_evidence_and_gates(model)
+        _invalidate_evidence_and_gates(model, as_of)
         _log(model, ledger, as_of, actor_role="System", actor_name="Clock Kernel",
              trigger="clock_expiry", previous_state=prev, new_state="EXPIRED",
              reason=f"Approval expired automatically on {model.expiry_date.isoformat()}.",
@@ -290,7 +319,7 @@ def expire_delegation(model, ledger, as_of, actor_role, actor_name=None, user_re
     d = model.delegation
     d.expiry_date = as_of - timedelta(days=1)
     d.status = "EXPIRED"
-    _invalidate_evidence_and_gates(model)
+    _invalidate_evidence_and_gates(model, as_of)
     if model.state == "APPROVED":
         model.state = "WATCH"
         model.open_watch_reason = f"Delegation {d.delegation_id} v{d.version} expired; evidence and gates invalidated."
@@ -320,46 +349,77 @@ def save_resumption_gates(
                        user_reason)
 
     updates = list(gate_updates or [])
-    # Validate everything before mutating gate state. Time gate start is the
-    # only intentional mutation on a refused save, and it leaves gate OPEN.
-    for cond, (wants_met, ev_ref) in zip(model.resumption_conditions, updates):
-        ref = ev_ref.strip()
-        if wants_met:
-            ok, msg = validate_evidence_ref(ref)
-            if not ok or ref in model.invalidated_evidence_refs:
-                return _refuse(model, ledger, as_of, actor_role, actor, "save_gates", prev,
-                               f"Gate '{cond.label}' needs fresh valid evidence. {msg}", user_reason,
-                               ["gate_evidence_ref"])
-            if cond.time_gate_days > 0:
-                if cond.started_on is None:
-                    cond.started_on = as_of
-                    cond.evidence_ref = ref
-                    cond.met = False
-                    return _refuse(model, ledger, as_of, actor_role, actor, "save_gates", prev,
-                                   f"Time gate '{cond.label}' started on {as_of.isoformat()}; requires {cond.time_gate_days} simulated days.",
-                                   user_reason)
-                elapsed = (as_of - cond.started_on).days
-                if elapsed < cond.time_gate_days:
-                    return _refuse(model, ledger, as_of, actor_role, actor, "save_gates", prev,
-                                   f"Time gate '{cond.label}' has {elapsed}/{cond.time_gate_days} simulated days elapsed.",
-                                   user_reason)
-    # If refreshed is checked but no new package fields were entered and the
-    # existing package is already valid, keep the existing package. This
-    # avoids blocking an unrelated gate change on retyping known evidence.
     merged_ref = evidence_ref.strip() or model.evidence_ref
     merged_date = evidence_date or model.evidence_date
     merged_owner = evidence_owner.strip() or model.evidence_owner
     merged_expiry = evidence_expiry or model.evidence_expiry
+
+    # Validate the evidence package before any gate mutation, including a
+    # time gate start. Old evidence dated before the latest invalidation
+    # must not start or satisfy a gate after a change.
     if evidence_refreshed:
         missing = validate_evidence_package(model, as_of, merged_ref, merged_date, merged_owner, merged_expiry)
         if missing:
             return _refuse(model, ledger, as_of, actor_role, actor, "save_gates", prev,
                            "Evidence cannot be marked refreshed; missing or invalid: " + ", ".join(missing) + ".",
                            user_reason, missing)
+    else:
+        explicit_missing: list[str] = []
+        if evidence_ref.strip():
+            explicit_missing.extend(validate_evidence_package(
+                model, as_of, evidence_ref, evidence_date, evidence_owner, evidence_expiry))
+        elif (
+            model.evidence_invalidated_at is not None
+            and evidence_date is not None
+            and evidence_date < model.evidence_invalidated_at
+        ):
+            explicit_missing.append(
+                "evidence_date on or after latest invalidation "
+                + model.evidence_invalidated_at.isoformat()
+            )
+        if explicit_missing:
+            return _refuse(model, ledger, as_of, actor_role, actor, "save_gates", prev,
+                           "Gate save refused; missing or invalid: " + ", ".join(explicit_missing) + ".",
+                           user_reason, explicit_missing)
+
+    # Validate every gate before mutating gate state. Time gate start is
+    # the only intentional mutation on a refused save, and it leaves the
+    # gate OPEN. A gate may keep its own current ref while a time gate is
+    # running or already met, but no other used or invalidated ref is fresh.
+    seen_gate_refs: set[str] = set()
+    for cond, (wants_met, ev_ref) in zip(model.resumption_conditions, updates):
+        ref = ev_ref.strip()
+        if wants_met:
+            ok, msg = validate_evidence_ref(ref)
+            reused = ref in model.used_evidence_refs and ref != cond.evidence_ref
+            if not ok or ref in model.invalidated_evidence_refs or reused or ref in seen_gate_refs:
+                detail = msg if not ok else "Evidence ref was previously used or invalidated."
+                return _refuse(model, ledger, as_of, actor_role, actor, "save_gates", prev,
+                               f"Gate '{cond.label}' needs fresh valid evidence. {detail}", user_reason,
+                               ["gate_evidence_ref"])
+            seen_gate_refs.add(ref)
+    for cond, (wants_met, ev_ref) in zip(model.resumption_conditions, updates):
+        ref = ev_ref.strip()
+        if wants_met and cond.time_gate_days > 0:
+            if cond.started_on is None:
+                cond.started_on = as_of
+                cond.evidence_ref = ref
+                cond.met = False
+                _remember_evidence_ref(model, ref)
+                return _refuse(model, ledger, as_of, actor_role, actor, "save_gates", prev,
+                               f"Time gate '{cond.label}' started on {as_of.isoformat()}; requires {cond.time_gate_days} simulated days.",
+                               user_reason)
+            elapsed = (as_of - cond.started_on).days
+            if elapsed < cond.time_gate_days:
+                return _refuse(model, ledger, as_of, actor_role, actor, "save_gates", prev,
+                               f"Time gate '{cond.label}' has {elapsed}/{cond.time_gate_days} simulated days elapsed.",
+                               user_reason)
 
     for cond, (wants_met, ev_ref) in zip(model.resumption_conditions, updates):
         cond.met = bool(wants_met)
         cond.evidence_ref = ev_ref.strip()
+        if wants_met:
+            _remember_evidence_ref(model, cond.evidence_ref)
         if not wants_met and cond.time_gate_days > 0:
             cond.started_on = None
     if evidence_refreshed:
@@ -369,6 +429,7 @@ def save_resumption_gates(
         model.evidence_expiry = merged_expiry
         model.evidence_valid = True
         model.evidence_refreshed = True
+        _remember_evidence_ref(model, merged_ref)
     # Unchecked means no new refresh claim in this save. Preserve existing
     # evidence validity so an unrelated gate change is not blocked or
     # silently downgraded. Change events still invalidate evidence.
@@ -438,6 +499,7 @@ def approve_proposal(
     model.evidence_date = evidence_date
     model.evidence_owner = evidence_owner.strip()
     model.evidence_expiry = evidence_expiry
+    _remember_evidence_ref(model, model.evidence_ref)
     model.approved_versions = dict(model.versions)
     model.open_watch_reason = ""
     model.executive_impact, model.executive_name, model.executive_direction = impact, exec_name, exec_dir
@@ -472,7 +534,7 @@ def supersede_delegation(model, ledger, as_of, actor_role, actor_name=None, new_
     d.status = "SUPERSEDED"
     if new_version is not None:
         d.version = new_version
-    _invalidate_evidence_and_gates(model)
+    _invalidate_evidence_and_gates(model, as_of)
     if prev == "APPROVED":
         model.state = "WATCH"
         model.open_watch_reason = f"Delegation {old_id} v{old_ver} superseded; evidence and gates invalidated."
@@ -510,7 +572,7 @@ def apply_event(
         if prev in {"EXPIRED", "RETIRED"}:
             return refuse(f"Cannot apply {trigger} to {prev} model.")
         change = _record_change(model, trigger, as_of, actor)
-        _invalidate_evidence_and_gates(model)
+        _invalidate_evidence_and_gates(model, as_of)
         if trigger == "incident":
             target = "SUSPENDED"
             model.open_watch_reason = "Incident triggered suspension. Evidence and gates invalidated."
@@ -582,6 +644,7 @@ def apply_event(
         model.evidence_date = evidence_date
         model.evidence_owner = evidence_owner.strip()
         model.evidence_expiry = evidence_expiry
+        _remember_evidence_ref(model, model.evidence_ref)
         model.approved_versions = dict(model.versions)
         model.open_watch_reason = ""
         warning = model.training_warning(as_of)

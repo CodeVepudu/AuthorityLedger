@@ -211,18 +211,18 @@ class LiveTestBugTests(unittest.TestCase):
         models, ledger = build_demo_state(BASE_DATE)
         payments = models["payments_fraud"]
         apply_event(payments, ledger, BASE_DATE, "pause_authority", "ML Engineer", user_reason=REASON)
-        self.assertIn("attempted suspend for by", ledger.entries[-1].delegation_label)
+        self.assertIn("Samir Patel attempted suspension", ledger.entries[-1].delegation_label)
         self.assertNotIn("attempted to", ledger.entries[-1].delegation_label)
         save_resumption_gates(payments, ledger, BASE_DATE, "ML Engineer",
                               gate_updates=[(True, "EV-PAY-PSI-001"), (True, "EV-PAY-DRIFT-001")],
                               evidence_refreshed=False, user_reason=REASON)
-        self.assertIn("attempted gate save for by", ledger.entries[-1].delegation_label)
+        self.assertIn("Samir Patel attempted gate save", ledger.entries[-1].delegation_label)
         from engine.machine import supersede_delegation, expire_delegation
         supersede_delegation(payments, ledger, BASE_DATE, "Model Risk Committee", user_reason=REASON)
-        self.assertIn("superseded delegation for by", ledger.entries[-1].delegation_label)
+        self.assertIn("Committee Chair superseded delegation", ledger.entries[-1].delegation_label)
         expire_delegation(payments, ledger, BASE_DATE, "Model Risk Committee", user_reason=REASON)
-        self.assertIn("attempted delegation expiry for by", ledger.entries[-1].delegation_label)
-        self.assertNotIn("for by by", ledger.entries[-1].delegation_label)
+        self.assertIn("Committee Chair attempted delegation expiry", ledger.entries[-1].delegation_label)
+        self.assertNotIn("for by", ledger.entries[-1].delegation_label)
 
     def test_refused_substantial_records_submitted_executive_impact(self):
         models, ledger = build_demo_state(BASE_DATE)
@@ -267,3 +267,209 @@ class LiveTestBugTests(unittest.TestCase):
         self.assertIn('key=f"exec_impact_{model.model_id}"', source)
         self.assertNotIn('exec_impact_{model.model_id}_{st.session_state', source)
         self.assertIn('ledger_key = f"ledger_grid_', source)
+
+
+class PR2RetestBugTests(unittest.TestCase):
+    def evidence(self, ref, evidence_date):
+        return {
+            "evidence_ref": ref,
+            "evidence_date": evidence_date,
+            "evidence_owner": "Evidence Owner",
+            "evidence_expiry": evidence_date + timedelta(days=90),
+        }
+
+    def test_credit_material_change_rejects_evidence_dated_before_change(self):
+        models, ledger = build_demo_state(BASE_DATE)
+        credit = models["credit_scoring"]
+        change_date = BASE_DATE + timedelta(days=14)  # 2027-01-03
+        changed = apply_event(
+            credit, ledger, change_date, "material_change", "Model Risk Owner",
+            user_reason=REASON,
+        )
+        self.assertTrue(changed.allowed, changed.reason)
+        self.assertEqual(credit.evidence_invalidated_at, change_date)
+
+        gate_updates = [(True, "EV-CRD-GATE-101"), (True, "EV-CRD-GATE-102")]
+        old_gate_save = save_resumption_gates(
+            credit, ledger, change_date, "Model Risk Committee",
+            gate_updates=gate_updates, evidence_refreshed=True, user_reason=REASON,
+            **self.evidence("EV-CRD-OLD-101", BASE_DATE),
+        )
+        self.assertFalse(old_gate_save.allowed)
+        self.assertIn("2027-01-03", old_gate_save.reason)
+        self.assertTrue(all(not c.met and c.started_on is None for c in credit.resumption_conditions))
+
+        started = save_resumption_gates(
+            credit, ledger, change_date, "Model Risk Committee",
+            gate_updates=gate_updates, evidence_refreshed=True, user_reason=REASON,
+            **self.evidence("EV-CRD-FRESH-101", change_date),
+        )
+        self.assertFalse(started.allowed)  # time gate starts
+        later = change_date + timedelta(days=7)
+        saved = save_resumption_gates(
+            credit, ledger, later, "Model Risk Committee",
+            gate_updates=gate_updates, evidence_refreshed=True, user_reason=REASON,
+            **self.evidence("EV-CRD-FRESH-102", change_date),
+        )
+        self.assertTrue(saved.allowed, saved.reason)
+
+        old_revalidate = apply_event(
+            credit, ledger, later, "revalidate_watch", "Model Risk Committee",
+            user_reason=REASON, **self.evidence("EV-CRD-OLD-102", BASE_DATE),
+        )
+        self.assertFalse(old_revalidate.allowed)
+        self.assertEqual(credit.state, "WATCH")
+        fresh_revalidate = apply_event(
+            credit, ledger, later, "revalidate_watch", "Model Risk Committee",
+            user_reason=REASON, **self.evidence("EV-CRD-FRESH-103", change_date),
+        )
+        self.assertTrue(fresh_revalidate.allowed, fresh_revalidate.reason)
+        self.assertEqual(credit.state, "APPROVED")
+
+    def test_collections_vendor_change_rejects_old_evidence_then_fresh_passes(self):
+        models, ledger = build_demo_state(BASE_DATE)
+        collections = models["collections_triage"]
+        change_date = BASE_DATE + timedelta(days=7)  # 2026-12-27
+        changed = apply_event(
+            collections, ledger, change_date, "vendor_change_notice", "Vendor Risk Lead",
+            user_reason=REASON,
+        )
+        self.assertTrue(changed.allowed, changed.reason)
+        self.assertEqual(collections.state, "PROPOSED")
+        self.assertEqual(collections.evidence_invalidated_at, change_date)
+
+        gate_updates = [(True, "EV-COL-GATE-101"), (True, "EV-COL-GATE-102")]
+        old_gate_save = save_resumption_gates(
+            collections, ledger, change_date, "Model Risk Committee",
+            gate_updates=gate_updates, evidence_refreshed=True, user_reason=REASON,
+            **self.evidence("EV-COL-OLD-101", BASE_DATE),
+        )
+        self.assertFalse(old_gate_save.allowed)
+        self.assertIn("2026-12-27", old_gate_save.reason)
+
+        started = save_resumption_gates(
+            collections, ledger, change_date, "Model Risk Committee",
+            gate_updates=gate_updates, evidence_refreshed=True, user_reason=REASON,
+            **self.evidence("EV-COL-FRESH-101", change_date),
+        )
+        self.assertFalse(started.allowed)  # time gate starts
+        later = change_date + timedelta(days=7)
+        saved = save_resumption_gates(
+            collections, ledger, later, "Model Risk Committee",
+            gate_updates=gate_updates, evidence_refreshed=True, user_reason=REASON,
+            **self.evidence("EV-COL-FRESH-102", change_date),
+        )
+        self.assertTrue(saved.allowed, saved.reason)
+
+        old_approve = approve_proposal(
+            collections, ledger, later, "Model Risk Committee", later + timedelta(days=30),
+            "Business Owner", True, user_reason=REASON,
+            **self.evidence("EV-COL-OLD-102", BASE_DATE),
+        )
+        self.assertFalse(old_approve.allowed)
+        self.assertEqual(collections.state, "PROPOSED")
+        fresh_approve = approve_proposal(
+            collections, ledger, later, "Model Risk Committee", later + timedelta(days=30),
+            "Business Owner", True, user_reason=REASON,
+            **self.evidence("EV-COL-FRESH-103", change_date),
+        )
+        self.assertTrue(fresh_approve.allowed, fresh_approve.reason)
+        self.assertEqual(collections.state, "APPROVED")
+
+    def test_resume_to_approved_rejects_stored_evidence_before_invalidation(self):
+        models, ledger = build_demo_state(BASE_DATE)
+        payments = models["payments_fraud"]
+        change_date = BASE_DATE + timedelta(days=7)
+        apply_event(payments, ledger, change_date, "material_change", "Payments Risk Lead", user_reason=REASON)
+        apply_event(payments, ledger, change_date, "pause_authority", "Business Owner", user_reason=REASON)
+        partial = apply_event(
+            payments, ledger, change_date, "resume_sign_off", "Model Risk Committee",
+            resume_target="RESTRICTED", user_reason=REASON,
+        )
+        self.assertTrue(partial.allowed, partial.reason)
+        gate_updates = [(True, "EV-PAY-GATE-101"), (True, "EV-PAY-GATE-102")]
+        save_resumption_gates(
+            payments, ledger, change_date, "Model Risk Committee",
+            gate_updates=gate_updates, evidence_refreshed=True, user_reason=REASON,
+            **self.evidence("EV-PAY-FRESH-101", change_date),
+        )
+        later = change_date + timedelta(days=7)
+        saved = save_resumption_gates(
+            payments, ledger, later, "Model Risk Committee",
+            gate_updates=gate_updates, evidence_refreshed=True, user_reason=REASON,
+            **self.evidence("EV-PAY-FRESH-102", change_date),
+        )
+        self.assertTrue(saved.allowed, saved.reason)
+        payments.evidence_date = BASE_DATE  # simulate stale stored package
+        refused = apply_event(
+            payments, ledger, later, "resume_sign_off", "Model Risk Committee",
+            resume_target="APPROVED", user_reason=REASON,
+        )
+        self.assertFalse(refused.allowed)
+        self.assertIn("2026-12-27", refused.reason)
+        self.assertEqual(payments.state, "RESTRICTED")
+        payments.evidence_date = change_date
+        allowed = apply_event(
+            payments, ledger, later, "resume_sign_off", "Model Risk Committee",
+            resume_target="APPROVED", user_reason=REASON,
+        )
+        self.assertTrue(allowed.allowed, allowed.reason)
+
+    def test_previously_used_evidence_ref_is_not_fresh(self):
+        models, ledger = build_demo_state(BASE_DATE)
+        collections = models["collections_triage"]
+        started = meet_gates(collections, ledger, BASE_DATE)
+        self.assertFalse(started.allowed)
+        later = BASE_DATE + timedelta(days=7)
+        saved = meet_gates(collections, ledger, later)
+        self.assertTrue(saved.allowed, saved.reason)
+        reused = approve_proposal(
+            collections, ledger, later, "Model Risk Committee", later + timedelta(days=30),
+            "Business Owner", True, user_reason=REASON,
+            evidence_ref="EV-NEW-2026-001", evidence_date=later,
+            evidence_owner="Evidence Owner", evidence_expiry=later + timedelta(days=90),
+        )
+        self.assertFalse(reused.allowed)
+        self.assertIn("previously used", reused.reason)
+
+    def test_actor_labels_are_natural_for_all_triggers(self):
+        from engine.ledger import ACTION_VERBS, LedgerEntry
+
+        for trigger in ACTION_VERBS:
+            for allowed in (True, False):
+                entry = LedgerEntry(
+                    index=1, timestamp="2026-12-20T00:00:00+00:00",
+                    model_id="m", model_name="Model", actor_role="Model Risk Committee",
+                    actor_name="Committee Chair", trigger=trigger,
+                    previous_state="WATCH", new_state="WATCH", evidence_hash="x",
+                    previous_ledger_hash="x", entry_hash="x", allowed=allowed,
+                    delegation_id="DEL-TST", delegation_version=1,
+                )
+                self.assertTrue(entry.delegation_label.startswith("Committee Chair "), entry.delegation_label)
+                self.assertNotIn(" for by", entry.delegation_label)
+                self.assertNotIn("attempted to saved", entry.delegation_label)
+        models, ledger = build_demo_state(BASE_DATE)
+        payments = models["payments_fraud"]
+        save_resumption_gates(
+            payments, ledger, BASE_DATE, "Model Risk Committee",
+            gate_updates=[(True, "EV-PAY-PSI-001"), (True, "EV-PAY-DRIFT-001")],
+            evidence_refreshed=False, user_reason=REASON,
+        )
+        self.assertIn("Committee Chair saved resumption gates", ledger.entries[-1].delegation_label)
+        refused = apply_event(
+            payments, ledger, BASE_DATE, "resume_sign_off", "ML Engineer",
+            resume_target="RESTRICTED", user_reason=REASON,
+        )
+        self.assertFalse(refused.allowed)
+        self.assertIn("Samir Patel attempted resume", ledger.entries[-1].delegation_label)
+
+    def test_streamlit_gate_save_and_reset_clear_action_inputs(self):
+        source = Path("streamlit_app.py").read_text(encoding="utf-8")
+        self.assertIn('st.session_state.user_reason = ""', source)
+        self.assertIn('st.session_state[f"exec_impact_{model_id}"]', source)
+        self.assertIn('st.session_state[f"exec_name_{model_id}"] = model.executive_name', source)
+        self.assertIn('st.session_state[f"gate_ev_ref_{model_id}_{epoch}"] = ""', source)
+        self.assertIn('st.session_state[f"gate_ev_owner_{model_id}_{epoch}"] = ""', source)
+        self.assertIn('st.session_state[f"approve_ev_owner_{model_id}"] = ""', source)
+        self.assertIn('evidence_refresh_cleared_{model.model_id}"] = True', source)
+        self.assertIn('not st.session_state.get(f"evidence_refresh_cleared_{model.model_id}", False)', source)
